@@ -555,7 +555,7 @@ body.page-topics.page-topic-detail .timeline::-webkit-scrollbar-thumb:hover { ba
 body.page-topics.page-topic-detail .tl-item { position: relative; margin: 0; padding: 0 4px 18px 28px; border-left: 0;
 }
 
-body.page-topics.page-topic-detail .tl-item::after { content: ""; position: absolute; top: 17px; bottom: -2px; left: 8px; width: 2px; border-radius: 999px; background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 62%, transparent), color-mix(in srgb, var(--primary-color) 18%, var(--border-color)));
+body.page-topics.page-topic-detail .tl-item::after { content: ""; position: absolute; top: 17px; bottom: -2px; left: 11px; width: 2px; border-radius: 999px; background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 62%, transparent), color-mix(in srgb, var(--primary-color) 18%, var(--border-color)));
 }
 
 body.page-topics.page-topic-detail .tl-item::before { content: ""; position: absolute; z-index: 1; top: 6px; left: 3px; width: 12px; height: 12px; border: 3px solid var(--bg-card); border-radius: 50%; background: var(--primary-color); box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-color) 14%, transparent);
