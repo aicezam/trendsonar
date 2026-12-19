@@ -20,11 +20,11 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
 
 COPY requirements.txt .
 
-RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ \
+RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple \
     && python -c "import pydantic_ai; print('pydantic_ai OK')"
 
 # 固定一个已知有镜像同步的 Playwright 版本
-RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 playwright==1.56.0 -i https://mirrors.aliyun.com/pypi/simple/ \
+RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 playwright==1.56.0 -i https://pypi.tuna.tsinghua.edu.cn/simple \
     && python -m playwright install-deps chromium \
     && python -m playwright install chromium
 
