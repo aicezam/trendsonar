@@ -2,7 +2,7 @@
 {% extends "base.html" %}
 {% block title %}TrendSonar{% endblock %}
 {% block head %}
-    <link rel="stylesheet" href="/static/css/pages/index.css?version=v0.1.8.6">
+    <link rel="stylesheet" href="/static/css/pages/index.css?v={{ settings.VERSION }}">
     <script src="/static/echarts.min.js"></script>
 {% endblock %}
 {% block content %}
@@ -132,12 +132,13 @@
             </div>
             <div class="chat-input-row">
                 <input type="text" id="chatInput" class="chat-input" placeholder="输入问题...">
-                <button id="chatSend" class="chat-send">发送</button>
+                <button id="chatSend" class="chat-send" type="button">发送</button>
+                <button id="chatStop" class="chat-send chat-stop is-hidden" type="button">停止</button>
             </div>
         </div>
     </div>
 
-    <div id="newsDetailModal" class="news-detail-modal" aria-hidden="true">
+    <div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true">
         <div class="news-detail-panel">
             <div class="news-detail-head">
                 <div>
@@ -152,7 +153,7 @@
         </div>
     </div>
 
-    <div id="termAnalysisModal" class="term-analysis-modal" aria-hidden="true">
+    <div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true">
         <div class="term-analysis-panel">
             <div class="term-analysis-head">
                 <div>
@@ -170,6 +171,9 @@
 {% endblock %}
 {% block scripts %}
     <script id="page-data" type="application/json">{{ {"uiDefaults": ui_defaults | default(settings.UI_DEFAULTS, true)} | tojson }}</script>
-    <script src="/static/marked.min.js"></script>
-    <script src="/static/js/pages/index.js?version=v0.1.8.7"></script>
+    <script src="/static/marked.min.js?v={{ settings.VERSION }}"></script>
+    <script src="/static/js/shared/multi-select.js?v={{ settings.VERSION }}"></script>
+    <script src="/static/js/shared/term-analysis-modal.js?v={{ settings.VERSION }}"></script>
+    <script src="/static/js/shared/news-detail-modal.js?v={{ settings.VERSION }}"></script>
+    <script src="/static/js/pages/index.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

@@ -439,7 +439,7 @@ body.page-report .modal-overlay { position: fixed; top: 0; left: 0; width: 100%;
 
 body.page-report .modal-overlay.show { display: flex; opacity: 1; }
 
-body.page-report .modal-content { background: var(--bg-card); border-radius: 20px; box-shadow: var(--shadow-lg); width: 92%; max-width: 550px; transform: translateY(12px); transition: transform 0.25s; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border-color); }
+body.page-report .modal-content { background: var(--bg-card); border-radius: 20px; box-shadow: var(--shadow-lg); width: 92%; max-width: 550px; max-height: 90dvh; transform: translateY(12px); transition: transform 0.25s; display: flex; flex-direction: column; overflow: visible; border: 1px solid var(--border-color); }
 
 body.page-report .modal-overlay.show .modal-content { transform: translateY(0); }
 

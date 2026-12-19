@@ -18,7 +18,7 @@ import numpy as np
 from sqlalchemy import delete, desc, or_, select
 from sqlalchemy.orm import defer
 
-from app.core.config import get_settings
+from app.core.config import BASE_DIR, get_settings
 from app.core.database import AsyncSessionLocal, check_db_connection
 from app.core.logger import logger
 from app.core.exceptions import AIConfigurationError, AIServiceUnavailableError
@@ -27,6 +27,7 @@ from app.services.ai_service import ai_service
 from app.services.admin_service import schedule_restart
 from app.services.cluster_service import cluster_service
 from app.services.crawler_service import crawler_service
+from app.services.graph_service import graph_service
 from app.services.news_title_service import refine_news_title_if_needed
 from app.services.report_service import report_service
 from app.services.task_manager import task_manager
@@ -38,8 +39,30 @@ from app.utils.tools import normalize_regions_to_countries
 
 settings = get_settings()
 
-DATA_DIR = Path("data")
+DATA_DIR = BASE_DIR / "data"
 STATE_FILE = DATA_DIR / "scheduler_state.json"
+
+
+def _clear_all_runtime_caches() -> None:
+    """在数据入库、聚类或分析完成后统一清空全部进程内只读缓存，避免前后端数据不一致。"""
+    for clearer in (
+        lambda: report_service.clear_local_cache(),
+        lambda: graph_service.clear_cache(),
+    ):
+        try:
+            clearer()
+        except Exception:
+            pass
+    try:
+        from app.api.endpoints.news import clear_news_api_caches
+        clear_news_api_caches()
+    except Exception:
+        pass
+    try:
+        from app.api.endpoints.reports import clear_report_endpoint_caches
+        clear_report_endpoint_caches()
+    except Exception:
+        pass
 
 
 def _body_fetch_concurrency(total_task: int, hard_cap: int = 2) -> int:
@@ -564,7 +587,8 @@ async def auto_analyze_sentiment_top_n() -> None:
         logger.debug(f"   📊 待分析新闻数: {len(items_to_process)}")
 
         total_items = len(items_to_process)
-        sem = asyncio.Semaphore(_body_fetch_concurrency(total_items))
+        llm_limit = max(1, min(int(getattr(get_settings(), "LLM_CONCURRENCY", 5) or 5), total_items, 10))
+        sem = asyncio.Semaphore(llm_limit)
         batch_size = 50
 
         async def analyze_task(news_item, index):
@@ -593,6 +617,8 @@ async def auto_analyze_sentiment_top_n() -> None:
                     news.sentiment_score = res["score"]
                     news.sentiment_label = res["label"]
                     news.category = res.get("category", "其他")
+                    if res.get("region"):
+                        news.region = normalize_regions_to_countries(res.get("region"))
                     news.keywords = res.get("keywords", [])
                     news.entities = res.get("entities", [])
                     db.add(news)
@@ -678,11 +704,9 @@ async def run_pipeline_task(generate_daily: bool = True, run_topic_task: bool = 
         raise
     except Exception as e:
         logger.error(f"❌ 任务执行异常: {e}")
+        raise
     finally:
-        try:
-            report_service.clear_local_cache()
-        except Exception:
-            pass
+        _clear_all_runtime_caches()
         gc.collect()
         _malloc_trim()
 
@@ -723,15 +747,16 @@ async def scheduled_task() -> None:
                 await asyncio.sleep(60)
                 continue
 
-            if not (settings.DATABASE_URL or "").strip():
+            current_settings = get_settings()
+            if not (current_settings.DATABASE_URL or "").strip():
                 logger.warning("⚠️ 未配置 DATABASE_URL，定时任务暂停运行")
                 await asyncio.sleep(60)
                 continue
             now = datetime.now()
 
-            interval_seconds = settings.SCHEDULE_INTERVAL_MINUTES * 60
+            interval_seconds = current_settings.SCHEDULE_INTERVAL_MINUTES * 60
             if (now - last_periodic_run).total_seconds() >= interval_seconds:
-                topic_interval_seconds = settings.TOPIC_SCHEDULE_INTERVAL_HOURS * 3600
+                topic_interval_seconds = current_settings.TOPIC_SCHEDULE_INTERVAL_HOURS * 3600
                 should_run_topics = (now - last_topic_run).total_seconds() >= topic_interval_seconds
                 result = await task_manager.start(
                     "pipeline",
@@ -754,30 +779,28 @@ async def scheduled_task() -> None:
                     last_weekly_final,
                     last_monthly_final,
                 )
-                logger.info("🔄 全流程任务完成，5秒后重启服务以释放内存...")
-                schedule_restart(delay_seconds=5)
-                return
 
-            if now.hour == 23 and now.minute == 58:
+            # 使用时间窗口（而非精确单分钟）判定日/周/月终报，防止任务跨分钟执行时漏触发
+            if now.hour == 23 and now.minute >= 55:
                 if last_daily_final != now.date():
-                    logger.info("⏰ [Schedule] 触发每日最终报告 (23:58)...")
+                    logger.info("⏰ [Schedule] 触发每日最终报告 (23:55+)...")
                     await report_service.generate_and_cache_global_report("daily")
                     last_daily_final = now.date()
                     _save_scheduler_state(last_periodic_run, last_topic_run, last_daily_final, last_weekly_final, last_monthly_final)
                     gc.collect()
 
-            if now.weekday() == 6 and now.hour == 23 and now.minute == 55:
+            if now.weekday() == 6 and now.hour == 23 and now.minute >= 50:
                 if last_weekly_final != now.date():
-                    logger.info("⏰ [Schedule] 触发每周最终报告 (周日 23:55)...")
+                    logger.info("⏰ [Schedule] 触发每周最终报告 (周日 23:50+)...")
                     await report_service.generate_and_cache_global_report("weekly")
                     last_weekly_final = now.date()
                     _save_scheduler_state(last_periodic_run, last_topic_run, last_daily_final, last_weekly_final, last_monthly_final)
                     gc.collect()
 
             tomorrow = now + timedelta(days=1)
-            if tomorrow.day == 1 and now.hour == 23 and now.minute == 50:
+            if tomorrow.day == 1 and now.hour == 23 and now.minute >= 45:
                 if last_monthly_final != now.date():
-                    logger.info("⏰ [Schedule] 触发每月最终报告 (月末 23:50)...")
+                    logger.info("⏰ [Schedule] 触发每月最终报告 (月末 23:45+)...")
                     await report_service.generate_and_cache_global_report("monthly")
                     last_monthly_final = now.date()
                     _save_scheduler_state(last_periodic_run, last_topic_run, last_daily_final, last_weekly_final, last_monthly_final)
@@ -812,197 +835,168 @@ async def scheduled_task() -> None:
 
 
 async def run_manual() -> None:
-    """
-    输入:
-    - 无
-
-    输出:
-    - 无
-
-    作用:
-    - 手动触发一次抓取与分析任务，并补齐日报/周报/月报缓存
-    """
+    """手动触发完整全流程任务，并补齐日报/周报/月报缓存。"""
 
     logger.info("🚀 手动任务开始...")
-    try:
-        with ai_service.task_retry_scope("手动全流程任务"):
-            items = await crawler_service.fetch_all_sources()
-            await crawler_service.save_raw_news(items)
-            await cluster_service.execute_clustering()
-            await auto_generate_summaries_top_n()
-            await auto_generate_summaries_categories_top_n()
-            await auto_analyze_sentiment_top_n()
-
-            await report_service.generate_and_cache_global_report("daily")
-            await report_service.generate_and_cache_global_report("weekly")
-            await report_service.generate_and_cache_global_report("monthly")
-
-            logger.info("✅ 手动任务结束")
-    finally:
-        try:
-            await topic_service.refresh_topics()
-        except AIServiceUnavailableError:
-            raise
-        except Exception as e:
-            logger.error(f"❌ 专题刷新异常: {e}")
-        
-        gc.collect()
+    await run_pipeline_task(generate_daily=True, run_topic_task=True)
+    with ai_service.task_retry_scope("手动周报与月报生成"):
+        await report_service.generate_and_cache_global_report("weekly")
+        await report_service.generate_and_cache_global_report("monthly")
+    _clear_all_runtime_caches()
+    gc.collect()
+    logger.info("✅ 手动任务结束")
 
 
 async def reanalyze_all_categories() -> Dict:
-    """
-    输入:
-    - 无
-
-    输出:
-    - 任务状态与成功更新条数
-
-    作用:
-    - 对全量新闻逐条调用 AI 进行重新分析，用于修复历史分类或策略调整
-    """
+    """对全量新闻分批重新分析（采用短事务分批读写，不长占连接，同步更新 region 字段）。"""
 
     logger.info("🔄 开始全量数据重新分析任务...")
 
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(select(News.id))
-        all_ids = result.scalars().all()
+    async with AsyncSessionLocal() as id_db:
+        result = await id_db.execute(select(News.id).order_by(News.id.asc()))
+        all_ids = list(result.scalars().all())
 
-        logger.info(f"   📊 待处理新闻总数: {len(all_ids)}")
+    logger.info(f"   📊 待处理新闻总数: {len(all_ids)}")
 
-        sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(5)
 
-        async def analyze_task(news_item):
-            async with sem:
-                try:
-                    text = news_item.summary or news_item.content or ""
-                    res = await ai_service.analyze_sentiment(news_item.title, text)
-                    if res:
-                        news_item.sentiment_score = res["score"]
-                        news_item.sentiment_label = res["label"]
-                        news_item.category = res.get("category", "其他")
-                        news_item.keywords = res["keywords"]
-                        news_item.entities = res["entities"]
-                        return True
-                except Exception as e:
-                    logger.error(f"   ⚠️ 分析失败 ({news_item.title}): {e}")
-                return False
+    async def analyze_task(news_item):
+        async with sem:
+            try:
+                text = news_item.summary or news_item.content or ""
+                res = await ai_service.analyze_sentiment(news_item.title, text)
+                if res:
+                    news_item.sentiment_score = res["score"]
+                    news_item.sentiment_label = res["label"]
+                    news_item.category = res.get("category", "其他")
+                    if res.get("region"):
+                        news_item.region = normalize_regions_to_countries(res.get("region"))
+                    news_item.keywords = res.get("keywords") or []
+                    news_item.entities = res.get("entities") or []
+                    return True
+            except Exception as e:
+                logger.error(f"   ⚠️ 分析失败 ({news_item.title}): {e}")
+            return False
 
-        tasks = []
-        batch_size = 50
-        count = 0
+    batch_size = 50
+    count = 0
 
-        for i in range(0, len(all_ids), batch_size):
-            batch_ids = all_ids[i : i + batch_size]
+    for i in range(0, len(all_ids), batch_size):
+        batch_ids = all_ids[i : i + batch_size]
 
-            async with AsyncSessionLocal() as db:
-                result = await db.execute(select(News).options(defer(News.embedding)).where(News.id.in_(batch_ids)))
-                current_batch_news = result.scalars().all()
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(News).options(defer(News.embedding)).where(News.id.in_(batch_ids)))
+            current_batch_news = result.scalars().all()
 
-                batch_tasks = [analyze_task(n) for n in current_batch_news]
-                results = await asyncio.gather(*batch_tasks)
+            batch_tasks = [analyze_task(n) for n in current_batch_news]
+            results = await asyncio.gather(*batch_tasks)
 
-                try:
-                    await db.commit()
-                    success_count = sum(1 for r in results if r)
-                    count += success_count
-                    logger.debug(f"   处理批次 {i} - {i + batch_size}，成功: {success_count}")
-                except Exception as e:
-                    logger.error(f"   ❌ 批次提交失败: {e}")
-                    await db.rollback()
-                
-                # 主动回收内存
-                del current_batch_news
-                del results
-                gc.collect()
+            try:
+                await db.commit()
+                success_count = sum(1 for r in results if r)
+                count += success_count
+                logger.debug(f"   处理批次 {i} - {i + batch_size}，成功: {success_count}")
+            except Exception as e:
+                logger.error(f"   ❌ 批次提交失败: {e}")
+                await db.rollback()
 
-        logger.info(f"✅ 全量重分析完成，共更新 {count} 条")
-        return {"status": "finished", "count": count}
+            del current_batch_news, results
+            gc.collect()
+
+    _clear_all_runtime_caches()
+    logger.info(f"✅ 全量重分析完成，共更新 {count} 条")
+    return {"status": "finished", "count": count}
 
 
 async def background_analyze_all() -> None:
-    """
-    输入:
-    - 无
+    """以主键游标分批扫描历史未分析新闻，杜绝仅扫前 250 条漏扫及空关键词死循环。"""
 
-    输出:
-    - 无
-
-    作用:
-    - 以批处理方式补全历史新闻的情感与关键词，并在结束后刷新报告缓存
-    """
-
-    logger.info("🚀 开始全量情感分析任务（处理所有未分析的历史数据）...")
+    logger.info("🚀 开始全量情感分析任务（按主键游标扫描历史未分析数据）...")
 
     total_processed = 0
     batch_size = 50
+    scan_page_size = 250
+    last_id = 0
 
     while True:
-        processed_in_batch = 0
-        async with AsyncSessionLocal() as db:
-            stmt = select(News).options(defer(News.embedding)).where(News.keywords.is_(None)).limit(batch_size)
-            result = await db.execute(stmt)
-            items = result.scalars().all()
-
-            if not items:
-                stmt = select(News).options(defer(News.embedding)).limit(batch_size * 5)
-                result = await db.execute(stmt)
-                all_candidates = result.scalars().all()
-                items = [
-                    n for n in all_candidates if not n.keywords or n.keywords == [] or n.keywords == "[]"
-                ][:batch_size]
-
-            if not items:
-                logger.info("   ⚠️ 未发现更多待分析数据")
+        items_to_process_ids: List[int] = []
+        async with AsyncSessionLocal() as scan_db:
+            stmt = (
+                select(News.id, News.keywords)
+                .where(News.id > last_id)
+                .order_by(News.id.asc())
+                .limit(scan_page_size)
+            )
+            rows = (await scan_db.execute(stmt)).all()
+            if not rows:
+                logger.info("   ✅ 已扫描完所有历史新闻")
                 break
+            last_id = int(rows[-1][0])
+            for nid, kw in rows:
+                if not kw or kw == [] or kw == "[]":
+                    items_to_process_ids.append(int(nid))
 
-            logger.info(f"   📦 本批次处理 {len(items)} 条...")
+        if not items_to_process_ids:
+            continue
 
-            sem = asyncio.Semaphore(10)
+        for offset in range(0, len(items_to_process_ids), batch_size):
+            chunk_ids = items_to_process_ids[offset : offset + batch_size]
+            processed_in_batch = 0
 
-            async def analyze_task(news_item):
-                async with sem:
-                    try:
-                        text = news_item.summary or news_item.content or ""
-                        if len(text) < 10:
-                            return {
-                                "score": 50,
-                                "label": "中立",
-                                "category": "其他",
-                                "keywords": ["无内容"],
-                                "entities": [],
-                            }
-                        return await ai_service.analyze_sentiment(news_item.title, text)
-                    except Exception as e:
-                        logger.error(f"   ⚠️ 分析失败 ({news_item.id}): {e}")
-                        return None
+            async with AsyncSessionLocal() as db:
+                stmt = select(News).options(defer(News.embedding)).where(News.id.in_(chunk_ids))
+                items = (await db.execute(stmt)).scalars().all()
+                if not items:
+                    continue
 
-            tasks = [analyze_task(n) for n in items]
-            results = await asyncio.gather(*tasks)
+                logger.info(f"   📦 本批次处理 {len(items)} 条 (游标 id <= {last_id})...")
+                sem = asyncio.Semaphore(10)
 
-            for news, res in zip(items, results):
-                if res:
-                    news.sentiment_score = res["score"]
-                    news.sentiment_label = res["label"]
-                    news.category = res.get("category", "其他")
-                    news.keywords = res["keywords"]
-                    news.entities = res["entities"]
-                    db.add(news)
-                    processed_in_batch += 1
-                else:
-                    news.keywords = ["分析失败"]
-                    db.add(news)
+                async def analyze_task(news_item):
+                    async with sem:
+                        try:
+                            text = (news_item.summary or news_item.content or "").strip()
+                            if len(text) < 10:
+                                return {
+                                    "score": 50,
+                                    "label": "中立",
+                                    "category": "其他",
+                                    "region": "全球",
+                                    "keywords": ["无内容"],
+                                    "entities": [],
+                                }
+                            return await ai_service.analyze_sentiment(news_item.title, text)
+                        except Exception as e:
+                            logger.error(f"   ⚠️ 分析失败 ({news_item.id}): {e}")
+                            return None
 
-            await db.commit()
-            
-            # 主动回收内存
-            del items
-            del results
-            gc.collect()
-            total_processed += processed_in_batch
-            logger.info(f"   ✅ 已更新 {processed_in_batch} 条，累计 {total_processed} 条")
+                results = await asyncio.gather(*[analyze_task(n) for n in items])
 
-        await asyncio.sleep(1)
+                for news, res in zip(items, results):
+                    if res:
+                        news.sentiment_score = res["score"]
+                        news.sentiment_label = res["label"]
+                        news.category = res.get("category", "其他")
+                        if res.get("region"):
+                            news.region = normalize_regions_to_countries(res.get("region"))
+                        # 防止 AI 返回空关键词列表导致下次扫描反复命中死循环
+                        news.keywords = res.get("keywords") or ["无关键词"]
+                        news.entities = res.get("entities") or []
+                        db.add(news)
+                        processed_in_batch += 1
+                    else:
+                        news.keywords = ["分析失败"]
+                        db.add(news)
 
+                await db.commit()
+                del items, results
+                gc.collect()
+                total_processed += processed_in_batch
+                logger.info(f"   ✅ 已更新 {processed_in_batch} 条，累计 {total_processed} 条")
+
+            await asyncio.sleep(0.5)
+
+    _clear_all_runtime_caches()
     await report_service.generate_and_cache_global_report("daily")
     await report_service.generate_and_cache_global_report("weekly")
     await report_service.generate_and_cache_global_report("monthly")

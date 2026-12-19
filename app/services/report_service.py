@@ -14,18 +14,30 @@ from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple, AsyncIterator
 
 import numpy as np
-from sqlalchemy import and_, case, cast, delete, desc, extract, func, literal, or_, select, true
+from sqlalchemy import Float, and_, case, cast, delete, desc, extract, func, literal, or_, select, true
 from sqlalchemy.orm import defer
 from sqlalchemy.dialects.postgresql import JSONB
 
-from app.core.database import AsyncSessionLocal, check_db_connection
+from app.core.database import AsyncSessionLocal
 from app.core.config import get_settings
-from app.core.exceptions import AIConfigurationError
+from app.core.exceptions import AIConfigurationError, AIServiceUnavailableError
 from app.core.logger import logger
 from app.core.prompts import prompt_manager
 from app.models.news import News
 from app.models.report import ReportCache
 from app.utils.news_ranking import get_news_field, normalize_datetime, sort_news_by_composite_score
+from app.utils.report_prompt_builder import (
+    build_report_ai_prompts,
+    build_report_scope_label,
+    build_report_stats_summary,
+    format_report_news_samples,
+    resolve_report_time_label,
+)
+from app.services.report_chart_queries import (
+    query_sentiment_chart,
+    query_source_chart,
+    query_word_cloud_chart,
+)
 
 settings = get_settings()
 from app.services.ai_service import ai_service
@@ -46,7 +58,18 @@ class ReportService:
     def __init__(self) -> None:
         self._chart_cache: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
         self._global_cache: Optional[Tuple[float, str, Dict[str, Any]]] = None
-        self._is_postgresql = (settings.DATABASE_URL or "").lower().startswith(("postgresql", "postgres"))
+        self._stream_locks: Dict[int, asyncio.Lock] = {}
+
+    def _get_stream_lock(self, report_id: int) -> asyncio.Lock:
+        if len(self._stream_locks) > 256:
+            idle_ids = [rid for rid, lock in self._stream_locks.items() if not lock.locked()]
+            for rid in idle_ids[:128]:
+                self._stream_locks.pop(rid, None)
+        return self._stream_locks.setdefault(int(report_id), asyncio.Lock())
+
+    @property
+    def _is_postgresql(self) -> bool:
+        return (get_settings().DATABASE_URL or "").lower().startswith(("postgresql", "postgres"))
 
     def clear_local_cache(self) -> None:
         """
@@ -180,7 +203,10 @@ class ReportService:
             max_ts = max_dt.timestamp() if max_dt else 0.0
             time_expr = literal(1.0)
             if max_ts > min_ts:
-                epoch_expr = extract("epoch", News.publish_date)
+                if self._is_postgresql:
+                    epoch_expr = extract("epoch", News.publish_date)
+                else:
+                    epoch_expr = cast(func.strftime("%s", News.publish_date), Float)
                 time_expr = (func.coalesce(epoch_expr, min_ts) - min_ts) / (max_ts - min_ts)
 
             composite_expr = (heat_expr * 0.4 + time_expr * 0.6).label("composite_score")
@@ -238,12 +264,18 @@ class ReportService:
         if news_ids:
             filters.append(News.id.in_(news_ids))
         if keyword:
-            parts = re.split(r"[\s,，、/|;；]+|及|与", keyword)
+            # 移除 `|及|与` 避免误拆“埃及/参与”，多词默认使用 AND 提高专题/报告精准度
+            parts = re.split(r"[\s,，、/|;；]+", keyword)
             terms = [p.strip() for p in parts if p and p.strip()]
             if len(terms) > 1:
-                filters.append(or_(*[News.title.ilike(f"%{t}%") for t in terms]))
-            else:
-                filters.append(News.title.ilike(f"%{keyword}%"))
+                term_filters = [
+                    or_(News.title.ilike(f"%{t}%"), News.summary.ilike(f"%{t}%"))
+                    for t in terms
+                ]
+                filters.append(and_(*term_filters))
+            elif terms:
+                t = terms[0]
+                filters.append(or_(News.title.ilike(f"%{t}%"), News.summary.ilike(f"%{t}%")))
         if category and category != "all":
             if "," in category:
                 filters.append(News.category.in_(category.split(",")))
@@ -272,98 +304,6 @@ class ReportService:
                 pass
         return filters
 
-    async def _get_word_cloud_chart_data_python(
-        self,
-        filters: List[Any],
-    ) -> Tuple[List[Dict[str, Any]], int]:
-        """
-        输入:
-        - `filters`: SQLAlchemy 查询过滤条件
-
-        输出:
-        - 词云数据与参与聚合的行数
-
-        作用:
-        - 为 SQLite 等非 PostgreSQL 数据库提供关键词 Python 聚合路径
-        """
-
-        async with AsyncSessionLocal() as db:
-            stmt = select(News.keywords).select_from(News)
-            if filters:
-                stmt = stmt.where(and_(*filters))
-            stmt = stmt.order_by(desc(News.heat_score)).limit(5000)
-            result = await db.execute(stmt)
-            keywords_values = result.scalars().all()
-
-        all_keywords: List[str] = []
-        for kws in keywords_values:
-            if not kws or not isinstance(kws, list):
-                continue
-            valid_kws = [
-                k.strip()
-                for k in kws
-                if k
-                and isinstance(k, str)
-                and k.strip()
-                and k.strip().lower() not in {"无内容", "null", "空", "none", ""}
-            ]
-            all_keywords.extend(valid_kws)
-
-        word_counts = Counter(all_keywords)
-        return [{"name": k, "value": v} for k, v in word_counts.most_common(50)], len(keywords_values)
-
-    async def _get_sentiment_chart_data_python(
-        self,
-        filters: List[Any],
-    ) -> Tuple[Dict[str, Any], int]:
-        """
-        输入:
-        - `filters`: SQLAlchemy 查询过滤条件
-
-        输出:
-        - 情感图表数据与参与聚合的行数
-
-        作用:
-        - 为 SQLite 等非 PostgreSQL 数据库提供情感关键词 Python 聚合路径
-        """
-
-        async with AsyncSessionLocal() as db:
-            stmt = select(News.sentiment_label, News.keywords).select_from(News)
-            if filters:
-                stmt = stmt.where(and_(*filters))
-            stmt = stmt.order_by(desc(News.heat_score)).limit(5000)
-            result = await db.execute(stmt)
-            rows = result.all()
-
-        sentiment_counts = {"正面": 0, "中立": 0, "负面": 0}
-        negative_keywords: List[str] = []
-        positive_keywords: List[str] = []
-        for label, kws in rows:
-            label_str = label if label in sentiment_counts else "中立"
-            sentiment_counts[label_str] += 1
-            if label_str in {"正面", "负面"} and kws and isinstance(kws, list):
-                valid_kws = [
-                    k.strip()
-                    for k in kws
-                    if k
-                    and isinstance(k, str)
-                    and k.strip()
-                    and k.strip().lower() not in {"无内容", "null", "空", "none", ""}
-                ]
-                if label_str == "负面":
-                    negative_keywords.extend(valid_kws)
-                else:
-                    positive_keywords.extend(valid_kws)
-
-        sentiment_dist = [
-            {"name": "正面", "value": sentiment_counts["正面"]},
-            {"name": "中立", "value": sentiment_counts["中立"]},
-            {"name": "负面", "value": sentiment_counts["负面"]},
-        ]
-        neg_keywords = [k for k, _ in Counter(negative_keywords).most_common(10)]
-        pos_keywords = [k for k, _ in Counter(positive_keywords).most_common(10)]
-        return {"sentiment_dist": sentiment_dist, "neg_keywords": neg_keywords, "pos_keywords": pos_keywords}, len(rows)
-
     async def _get_word_cloud_chart_data(
         self,
         keyword: str = "",
@@ -372,66 +312,12 @@ class ReportService:
         category: Optional[str] = None,
         region: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        if not await check_db_connection(verbose=False):
-            return []
-
-        t0 = monotonic()
         filters = self._build_news_filters(
-            keyword=keyword,
-            start_date=start_date,
-            end_date=end_date,
-            category=category,
-            region=region,
-            source=None,
+            keyword=keyword, start_date=start_date, end_date=end_date, category=category, region=region, source=None
         )
-
-        if not self._is_postgresql:
-            data, row_count = await self._get_word_cloud_chart_data_python(filters)
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(词云)慢查询: {elapsed:.2f}s | 行数={row_count} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
-
-        try:
-            jsonb_keywords = case(
-                (func.jsonb_typeof(cast(News.keywords, JSONB)) == "array", cast(News.keywords, JSONB)),
-                else_=cast(literal("[]"), JSONB),
-            )
-            kw = func.jsonb_array_elements_text(jsonb_keywords).table_valued("value").alias("kw")
-
-            async with AsyncSessionLocal() as db:
-                stmt = (
-                    select(kw.c.value.label("name"), func.count().label("value"))
-                    .select_from(News)
-                    .join(kw, true())
-                )
-                if filters:
-                    stmt = stmt.where(and_(*filters))
-                stmt = stmt.where(func.length(func.trim(kw.c.value)) > 0)
-                stmt = stmt.where(func.lower(func.trim(kw.c.value)).notin_(["无内容", "null", "空", "none", ""]))
-                stmt = stmt.group_by(kw.c.value).order_by(desc("value")).limit(50)
-
-                result = await db.execute(stmt)
-                rows = result.all()
-
-            data = [{"name": str(name), "value": int(value)} for name, value in rows]
-
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(词云)慢查询: {elapsed:.2f}s | 数量={len(data)} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
-        except Exception:
-            data, row_count = await self._get_word_cloud_chart_data_python(filters)
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(词云)慢查询: {elapsed:.2f}s | 行数={row_count} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
+        return await query_word_cloud_chart(
+            filters, is_postgresql=self._is_postgresql, category=category, start_date=start_date, end_date=end_date
+        )
 
     async def _get_source_chart_data(
         self,
@@ -441,35 +327,10 @@ class ReportService:
         category: Optional[str] = None,
         region: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        if not await check_db_connection(verbose=False):
-            return []
-
-        t0 = monotonic()
         filters = self._build_news_filters(
-            keyword=keyword,
-            start_date=start_date,
-            end_date=end_date,
-            category=category,
-            region=region,
-            source=None,
+            keyword=keyword, start_date=start_date, end_date=end_date, category=category, region=region, source=None
         )
-
-        async with AsyncSessionLocal() as db:
-            stmt = select(News.source.label("name"), func.count().label("value")).select_from(News)
-            if filters:
-                stmt = stmt.where(and_(*filters))
-            stmt = stmt.where(func.length(func.trim(News.source)) > 0)
-            stmt = stmt.group_by(News.source).order_by(desc("value")).limit(10)
-            result = await db.execute(stmt)
-            rows = result.all()
-
-        data = [{"name": str(name), "value": int(value)} for name, value in rows]
-        elapsed = monotonic() - t0
-        if elapsed > 0.5:
-            logger.info(
-                f"图表数据(来源)慢查询: {elapsed:.2f}s | 数量={len(data)} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-            )
-        return data
+        return await query_source_chart(filters, category=category, start_date=start_date, end_date=end_date)
 
     async def _get_sentiment_chart_data(
         self,
@@ -479,89 +340,12 @@ class ReportService:
         category: Optional[str] = None,
         region: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not await check_db_connection(verbose=False):
-             return {"sentiment_dist": [], "neg_keywords": [], "pos_keywords": []}
-
-        t0 = monotonic()
         filters = self._build_news_filters(
-            keyword=keyword,
-            start_date=start_date,
-            end_date=end_date,
-            category=category,
-            region=region,
-            source=None,
+            keyword=keyword, start_date=start_date, end_date=end_date, category=category, region=region, source=None
         )
-
-        if not self._is_postgresql:
-            data, row_count = await self._get_sentiment_chart_data_python(filters)
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(情感)慢查询: {elapsed:.2f}s | 行数={row_count} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
-
-        label_expr = case(
-            (News.sentiment_label.in_(["正面", "中立", "负面"]), News.sentiment_label),
-            else_=literal("中立"),
-        ).label("name")
-
-        try:
-            jsonb_keywords = case(
-                (func.jsonb_typeof(cast(News.keywords, JSONB)) == "array", cast(News.keywords, JSONB)),
-                else_=cast(literal("[]"), JSONB),
-            )
-            kw = func.jsonb_array_elements_text(jsonb_keywords).table_valued("value").alias("kw")
-
-            async with AsyncSessionLocal() as db:
-                stmt_dist = select(label_expr, func.count().label("value")).select_from(News)
-                if filters:
-                    stmt_dist = stmt_dist.where(and_(*filters))
-                stmt_dist = stmt_dist.group_by(label_expr)
-                dist_rows = (await db.execute(stmt_dist)).all()
-
-                stmt_neg = select(kw.c.value.label("name"), func.count().label("value")).select_from(News).join(kw, true())
-                if filters:
-                    stmt_neg = stmt_neg.where(and_(*filters))
-                stmt_neg = stmt_neg.where(News.sentiment_label == "负面")
-                stmt_neg = stmt_neg.where(func.length(func.trim(kw.c.value)) > 0)
-                stmt_neg = stmt_neg.where(func.lower(func.trim(kw.c.value)).notin_(["无内容", "null", "空", "none", ""]))
-                stmt_neg = stmt_neg.group_by(kw.c.value).order_by(desc("value")).limit(10)
-                neg_rows = (await db.execute(stmt_neg)).all()
-
-                stmt_pos = select(kw.c.value.label("name"), func.count().label("value")).select_from(News).join(kw, true())
-                if filters:
-                    stmt_pos = stmt_pos.where(and_(*filters))
-                stmt_pos = stmt_pos.where(News.sentiment_label == "正面")
-                stmt_pos = stmt_pos.where(func.length(func.trim(kw.c.value)) > 0)
-                stmt_pos = stmt_pos.where(func.lower(func.trim(kw.c.value)).notin_(["无内容", "null", "空", "none", ""]))
-                stmt_pos = stmt_pos.group_by(kw.c.value).order_by(desc("value")).limit(10)
-                pos_rows = (await db.execute(stmt_pos)).all()
-
-            dist_map = {str(name): int(value) for name, value in dist_rows}
-            sentiment_dist = [
-                {"name": "正面", "value": int(dist_map.get("正面", 0))},
-                {"name": "中立", "value": int(dist_map.get("中立", 0))},
-                {"name": "负面", "value": int(dist_map.get("负面", 0))},
-            ]
-            neg_keywords = [str(name) for name, _ in neg_rows]
-            pos_keywords = [str(name) for name, _ in pos_rows]
-
-            data = {"sentiment_dist": sentiment_dist, "neg_keywords": neg_keywords, "pos_keywords": pos_keywords}
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(情感分布)慢查询: {elapsed:.2f}s | negN={len(neg_keywords)} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
-        except Exception:
-            data, row_count = await self._get_sentiment_chart_data_python(filters)
-            elapsed = monotonic() - t0
-            if elapsed > 0.5:
-                logger.info(
-                    f"图表数据(情感)慢查询: {elapsed:.2f}s | 行数={row_count} | 分类={category or ''} | 范围={start_date or ''}~{end_date or ''}"
-                )
-            return data
+        return await query_sentiment_chart(
+            filters, is_postgresql=self._is_postgresql, category=category, start_date=start_date, end_date=end_date
+        )
 
     async def _get_list_chart_data(
         self,
@@ -574,44 +358,20 @@ class ReportService:
         limit: int = 50,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        if not await check_db_connection(verbose=False):
-            return []
-
         t0 = monotonic()
         filters = self._build_news_filters(
-            keyword=keyword,
-            start_date=start_date,
-            end_date=end_date,
-            category=category,
-            region=region,
-            source=source,
+            keyword=keyword, start_date=start_date, end_date=end_date, category=category, region=region, source=source
         )
-
         data = await self._get_ranked_report_news(filters, limit=limit, offset=offset)
-
         elapsed = monotonic() - t0
         if elapsed > 0.5:
             logger.info(
-                f"chart-data list 慢查询: {elapsed:.2f}s | items={len(data)} | offset={offset} | category={category or ''} | range={start_date or ''}~{end_date or ''}"
+                f"chart-data list 慢查询: {elapsed:.2f}s | items={len(data)} | offset={offset} | category={category or ''}"
             )
         return data
 
     async def generate_and_cache_global_report(self, period: str = "weekly") -> None:
-        """
-        输入:
-        - `period`: 周期（daily/weekly/monthly）
-
-        输出:
-        - 无
-
-        作用:
-        - 生成指定周期的全局报告并写入缓存
-        """
-        
-        if not await check_db_connection(verbose=False):
-            logger.warning("⚠️ 数据库连接不可用，跳过生成全局报告缓存")
-            return
-
+        """生成指定周期的全局报告并写入缓存。"""
         logger.info(f"📊 开始生成全局大盘报告缓存 ({period})...")
         try:
             today = datetime.now()
@@ -644,21 +404,7 @@ class ReportService:
             logger.error(f"❌ 生成报告缓存失败: {e}")
 
     async def save_report_cache(self, r_type: str, keyword: str, data: Dict[str, Any]) -> Optional[int]:
-        """
-        输入:
-        - `r_type`: 报告类型（global/keyword）
-        - `keyword`: 关键词或周期标识（global 时用 daily/weekly/monthly）
-        - `data`: 报告结构化数据
-
-        输出:
-        - 无
-
-        作用:
-        - 写入报告缓存，并对数量与同日重复缓存进行控制
-        """
-        if not await check_db_connection(verbose=False):
-            return None
-
+        """写入报告缓存，并对数量与同日重复缓存进行控制，同时失效全局内存缓存。"""
         async with AsyncSessionLocal() as db:
             if r_type == "global":
                 today_start = datetime.combine(datetime.now().date(), datetime.min.time())
@@ -687,329 +433,285 @@ class ReportService:
             db.add(cache)
             await db.commit()
             await db.refresh(cache)
+            if r_type == "global":
+                self._global_cache = None
             return int(cache.id)
-        return None
 
     async def get_recent_reports(self, limit: int = 10, keyword: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - `limit`: 返回数量上限
-
-        输出:
-        - 最近关键词报告列表（按关键词去重）
-
-        作用:
-        - 为前端展示最近生成的关键词报告入口
-        """
-        if not await check_db_connection(verbose=False):
-            return []
-
+        """仅查询报告元数据列，不拉取大体积 `ReportCache.data` JSON。"""
         async with AsyncSessionLocal() as db:
-            stmt = select(ReportCache).where(ReportCache.report_type == "keyword")
+            stmt = select(ReportCache.id, ReportCache.keyword, ReportCache.created_at).where(
+                ReportCache.report_type == "keyword"
+            )
             if keyword:
                 stmt = stmt.where(ReportCache.keyword == keyword)
             stmt = stmt.order_by(desc(ReportCache.created_at)).limit(limit * 5)
-            result = await db.execute(stmt)
-            reports = result.scalars().all()
+            rows = (await db.execute(stmt)).all()
 
             if keyword:
                 return [
                     {
-                        "keyword": r.keyword,
-                        "date": r.created_at.strftime("%Y-%m-%d %H:%M"),
-                        "created_at": r.created_at.isoformat(),
-                        "id": r.id,
+                        "keyword": r_kw,
+                        "date": r_created.strftime("%Y-%m-%d %H:%M"),
+                        "created_at": r_created.isoformat(),
+                        "id": r_id,
                     }
-                    for r in reports[:limit]
-                    if r.keyword
+                    for r_id, r_kw, r_created in rows[:limit]
+                    if r_kw
                 ]
 
             seen = set()
             recent = []
-            for r in reports:
-                if r.keyword and r.keyword not in seen:
+            for r_id, r_kw, r_created in rows:
+                if r_kw and r_kw not in seen:
                     recent.append(
                         {
-                            "keyword": r.keyword,
-                            "date": r.created_at.strftime("%Y-%m-%d %H:%M"),
-                            "created_at": r.created_at.isoformat(),
-                            "id": r.id,
+                            "keyword": r_kw,
+                            "date": r_created.strftime("%Y-%m-%d %H:%M"),
+                            "created_at": r_created.isoformat(),
+                            "id": r_id,
                         }
                     )
-                    seen.add(r.keyword)
+                    seen.add(r_kw)
                     if len(recent) >= limit:
                         break
             return recent
 
     async def get_report_history(self, keyword: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - `keyword`: 关键词
-
-        输出:
-        - 该关键词下的历史报告记录列表
-
-        作用:
-        - 支持关键词报告历史回溯
-        """
-        if not await check_db_connection(verbose=False):
-            return []
-
+        """查询关键词报告历史（仅选元数据列）。"""
         async with AsyncSessionLocal() as db:
             stmt = (
-                select(ReportCache)
+                select(ReportCache.id, ReportCache.keyword, ReportCache.created_at)
                 .where(ReportCache.report_type == "keyword", ReportCache.keyword == keyword)
                 .order_by(desc(ReportCache.created_at))
             )
             if limit:
                 stmt = stmt.limit(limit)
-            result = await db.execute(stmt)
-            reports = result.scalars().all()
+            rows = (await db.execute(stmt)).all()
             return [
                 {
-                    "id": r.id, 
-                    "date": r.created_at.strftime("%Y-%m-%d %H:%M"), 
-                    "created_at": r.created_at.isoformat(),
-                    "keyword": r.keyword
+                    "id": r_id,
+                    "date": r_created.strftime("%Y-%m-%d %H:%M"),
+                    "created_at": r_created.isoformat(),
+                    "keyword": r_kw,
                 }
-                for r in reports
+                for r_id, r_kw, r_created in rows
             ]
 
     async def get_global_history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - 无
-
-        输出:
-        - 全局报告历史记录列表
-
-        作用:
-        - 支持全局报告历史回溯
-        """
-        if not await check_db_connection(verbose=False):
-            return []
-
+        """查询全局报告历史（仅选元数据列）。"""
         async with AsyncSessionLocal() as db:
             stmt = (
-                select(ReportCache)
+                select(ReportCache.id, ReportCache.keyword, ReportCache.created_at)
                 .where(ReportCache.report_type == "global")
                 .order_by(desc(ReportCache.created_at))
+                .limit(limit or 100)
             )
-            stmt = stmt.limit(limit or 100)
-            result = await db.execute(stmt)
-            reports = result.scalars().all()
+            rows = (await db.execute(stmt)).all()
             return [
                 {
-                    "id": r.id,
-                    "date": r.created_at.strftime("%Y-%m-%d %H:%M"),
-                    "created_at": r.created_at.isoformat(),
-                    "type": r.keyword or "weekly",
+                    "id": r_id,
+                    "date": r_created.strftime("%Y-%m-%d %H:%M"),
+                    "created_at": r_created.isoformat(),
+                    "type": r_kw or "weekly",
                 }
-                for r in reports
+                for r_id, r_kw, r_created in rows
             ]
 
     async def delete_report_cache(self, report_id: int) -> bool:
-        if not await check_db_connection(verbose=False):
-            return False
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(ReportCache).where(ReportCache.id == report_id))
             cached = result.scalar_one_or_none()
             if not cached:
                 return False
+            is_global = cached.report_type == "global"
             await db.delete(cached)
             await db.commit()
+            if is_global:
+                self._global_cache = None
             return True
 
     async def find_latest_report_id(self, keyword: str = "") -> Optional[int]:
-        if not await check_db_connection(verbose=False):
-            return None
         async with AsyncSessionLocal() as db:
             if keyword:
                 stmt = select(ReportCache.id).where(ReportCache.report_type == "keyword", ReportCache.keyword == keyword)
             else:
-                stmt = select(ReportCache.id).where(ReportCache.report_type == "global").order_by(desc(ReportCache.created_at))
-                # Just take the latest global report
-            
+                stmt = select(ReportCache.id).where(ReportCache.report_type == "global")
             stmt = stmt.order_by(desc(ReportCache.created_at)).limit(1)
             result = await db.execute(stmt)
             return result.scalar_one_or_none()
 
-    async def stream_ai_analysis(self, report_id: int) -> AsyncIterator[str]:
-        logger.info(f"🔄 stream_ai_analysis 进入: report_id={report_id}")
-        if not await check_db_connection(verbose=False):
-            logger.error(f"❌ DB 连接失败: report_id={report_id}")
-            yield "数据库连接失败"
-            return
+    async def _prepare_report_ai_prompt(
+        self,
+        db: AsyncSessionLocal,
+        *,
+        report_type: str,
+        cached_keyword: str,
+        data: Dict[str, Any],
+    ) -> Tuple[Optional[str], Optional[str], int]:
+        """统一加载报告对应的 AI 样本与提示词，确保日期/筛选/统计口径与图表完全一致。"""
+        params = dict(data.get("params") or {})
+        keyword = (params.get("keyword") or cached_keyword or "") if report_type == "keyword" else ""
+        start_date = params.get("start_date")
+        end_date = params.get("end_date")
+        category = params.get("category")
+        region = params.get("region")
+        source = params.get("source")
+        news_ids = params.get("news_ids")
 
+        ai_filters = self._build_news_filters(
+            keyword=keyword,
+            start_date=start_date,
+            end_date=end_date,
+            category=category,
+            region=region,
+            source=source,
+            news_ids=news_ids,
+        )
+        ai_stmt = (
+            select(
+                News.title,
+                func.substr(News.content, 1, 1000).label("content"),
+                News.summary,
+                News.heat_score,
+                News.source,
+                News.url,
+                News.publish_date,
+            )
+            .select_from(News)
+            .order_by(desc(News.heat_score), desc(News.publish_date))
+            .limit(100)
+        )
+        if ai_filters:
+            ai_stmt = ai_stmt.where(and_(*ai_filters))
+        ai_rows = (await db.execute(ai_stmt)).all()
+        if not ai_rows:
+            return None, None, 0
+
+        scope_str = build_report_scope_label(keyword=keyword, category=category, region=region, source=source)
+        time_range_label = resolve_report_time_label(
+            start_date=start_date,
+            end_date=end_date,
+            summary_time_range=(data.get("summary") or {}).get("time_range"),
+            sample_dates=(row[6] for row in ai_rows),
+        )
+        stats_summary = build_report_stats_summary(data, sample_count=len(ai_rows))
+        news_lines = format_report_news_samples(ai_rows)
+        sys_prompt, usr_prompt = build_report_ai_prompts(
+            keyword=keyword,
+            time_range_label=time_range_label,
+            scope_str=scope_str,
+            stats_summary=stats_summary,
+            news_lines=news_lines,
+            sample_count=len(ai_rows),
+        )
+        return sys_prompt, usr_prompt, len(ai_rows)
+
+    async def _update_report_ai_state(self, report_id: int, *, status: str, analysis: Optional[str] = None) -> None:
+        """短事务更新报告 AI 状态与正文，不在流式生成期间长期占用数据库连接池。"""
         async with AsyncSessionLocal() as db:
-            result = await db.execute(select(ReportCache).where(ReportCache.id == report_id))
-            cached = result.scalar_one_or_none()
+            cached = (await db.execute(select(ReportCache).where(ReportCache.id == report_id))).scalar_one_or_none()
             if not cached:
-                logger.warning(f"⚠️ 报告未找到: report_id={report_id}")
-                yield "报告未找到"
                 return
+            current_data = dict(cached.data or {})
+            current_data["ai_status"] = status
+            if analysis is not None:
+                current_data["ai_analysis"] = analysis
+            cached.data = current_data
+            await db.commit()
+            if cached.report_type == "global":
+                self._global_cache = None
 
-            data = dict(cached.data or {})
-            
-            # If already done or has content (legacy support), yield result directly
-            ai_status = data.get("ai_status")
-            ai_analysis = data.get("ai_analysis")
-            logger.info(f"ℹ️ 报告状态: id={report_id} status={ai_status} len={len(ai_analysis or '')}")
-            
-            if (ai_status == "done" or (ai_analysis and len(ai_analysis) > 100)) and ai_analysis:
-                # Update status if missing
-                if ai_status != "done":
+    async def stream_ai_analysis(self, report_id: int) -> AsyncIterator[str]:
+        """
+        流式生成报告 AI 综述：
+        1. 使用按 `report_id` 粒度的锁防并发覆盖；
+        2. 短事务读取素材后立即关闭 DB 会话，SSE 期间零连接池占用；
+        3. 仅在流式正常完成且内容有效时置 `done`，中断/取消置 `interrupted` 绝不固化残缺文本。
+        """
+        logger.info(f"🔄 stream_ai_analysis 进入: report_id={report_id}")
+        lock = self._get_stream_lock(report_id)
+        async with lock:
+            # 1. 短事务读取状态与构造 Prompt
+            async with AsyncSessionLocal() as db:
+                cached = (await db.execute(select(ReportCache).where(ReportCache.id == report_id))).scalar_one_or_none()
+                if not cached:
+                    logger.warning(f"⚠️ 报告未找到: report_id={report_id}")
+                    yield "报告未找到"
+                    return
+
+                data = dict(cached.data or {})
+                ai_status = data.get("ai_status")
+                ai_analysis = data.get("ai_analysis")
+                logger.info(f"ℹ️ 报告状态: id={report_id} status={ai_status} len={len(ai_analysis or '')}")
+
+                if ai_status == "done" and ai_analysis:
+                    yield ai_analysis
+                    return
+
+                sys_prompt, usr_prompt, sample_count = await self._prepare_report_ai_prompt(
+                    db,
+                    report_type=cached.report_type,
+                    cached_keyword=cached.keyword or "",
+                    data=data,
+                )
+                if sample_count == 0 or not usr_prompt:
+                    msg = "未找到相关数据，无法进行分析。"
                     data["ai_status"] = "done"
+                    data["ai_analysis"] = msg
                     cached.data = data
                     await db.commit()
-                yield ai_analysis
-                return
+                    yield msg
+                    return
 
-            # Prepare context
-            params = dict(data.get("params") or {})
-            keyword = (params.get("keyword") or cached.keyword or "") if cached.report_type == "keyword" else ""
-            start_date = params.get("start_date")
-            end_date = params.get("end_date")
-            category = params.get("category")
-            region = params.get("region")
-            source = params.get("source")
-
-            scope_parts = []
-            if keyword:
-                scope_parts.append(f"关键词={keyword}")
-            if category and category != "all":
-                scope_parts.append(f"领域={category}")
-            if region and region != "all":
-                scope_parts.append(f"地区={region}")
-            if source and source != "all":
-                scope_parts.append(f"来源={source}")
-            scope_str = "；".join(scope_parts) if scope_parts else "全量样本"
-
-            ai_start = start_date or (datetime.now().date() - timedelta(days=0)).strftime("%Y-%m-%d")
-            ai_end = end_date or datetime.now().date().strftime("%Y-%m-%d")
-            time_range_label = f"{ai_start} 至 {ai_end}" if ai_start != ai_end else ai_end
-
-            ai_filters = self._build_news_filters(
-                keyword=keyword,
-                start_date=ai_start,
-                end_date=ai_end,
-                category=category,
-                region=region,
-                source=source,
-            )
-
-            ai_stmt = (
-                select(
-                    News.title,
-                    func.substr(News.content, 1, 1000).label("content"),
-                    News.summary,
-                    News.heat_score,
-                    News.source,
-                    News.url,
-                    News.publish_date,
-                )
-                .select_from(News)
-                .order_by(desc(News.heat_score), desc(News.publish_date))
-                .limit(100)
-            )
-            if ai_filters:
-                ai_stmt = ai_stmt.where(and_(*ai_filters))
-            ai_result = await db.execute(ai_stmt)
-            ai_rows = ai_result.all()
-
-            if not ai_rows:
-                yield "未找到相关数据，无法进行分析。"
-                data["ai_status"] = "done"
-                data["ai_analysis"] = "未找到相关数据，无法进行分析。"
+                data["ai_status"] = "running"
                 cached.data = data
                 await db.commit()
-                return
 
-            def compact_text(text: Any, max_len: int = 180) -> str:
-                t = (text or "").replace("\r", " ").replace("\n", " ").strip()
-                if len(t) > max_len:
-                    return t[:max_len] + "…"
-                return t
-
-            news_lines = []
-            for idx, (title, content, summary, heat, src, url, pub_dt) in enumerate(ai_rows, start=1):
-                body = content if content else summary
-                body_str = compact_text(body, 220)
-                title_str = compact_text(title, 80)
-                src_str = compact_text(src, 30)
-                time_str = pub_dt.isoformat() if pub_dt else ""
-                news_lines.append(
-                    f"{idx}. [热度:{(heat or 0):.1f}] [{src_str}] {title_str}\n   时间: {time_str}\n   正文: {body_str}\n   链接: {url}"
-                )
-
-            # Build prompt
-            if keyword:
-                prompt = prompt_manager.get_user_prompt(
-                    "report_keyword_analysis",
-                    keyword=keyword,
-                    time_range_label=time_range_label,
-                    scope_str=scope_str,
-                    news_lines="\n\n".join(news_lines)
-                )
-            else:
-                prompt = prompt_manager.get_user_prompt(
-                    "report_global_analysis",
-                    time_range_label=time_range_label,
-                    scope_str=scope_str,
-                    news_lines="\n\n".join(news_lines)
-                )
-
-            # Mark as running
-            data["ai_status"] = "running"
-            cached.data = data
-            await db.commit()
-
-            # Stream
+            # 2. 脱离数据库连接执行流式生成
             full_text = ""
             last_flush = monotonic()
-            
+            completed_normally = False
             try:
-                async for chunk in ai_service.stream_completion(prompt, route_key="REPORT"):
+                async for chunk in ai_service.stream_completion(usr_prompt, system_prompt=sys_prompt or "", route_key="REPORT"):
                     full_text += chunk
                     yield chunk
 
                     if len(full_text) > 100000:
                         yield "\n[系统提示: 生成内容过长，已截断]"
                         break
-                    
-                    # Incremental update
-                    now = monotonic()
-                    if (now - last_flush) >= 2.0:
-                        data["ai_analysis"] = full_text
-                        cached.data = dict(data)
-                        await db.commit()
-                        last_flush = now
-                
-                # Update DB with full result
-                data["ai_analysis"] = full_text
-                data["ai_status"] = "done"
-                cached.data = dict(data)
-                await db.commit()
 
+                    now = monotonic()
+                    if (now - last_flush) >= 2.5:
+                        await self._update_report_ai_state(report_id, status="running", analysis=full_text)
+                        last_flush = now
+
+                if full_text.strip() and not full_text.strip().startswith("AI 服务暂时不可用"):
+                    completed_normally = True
+                    await self._update_report_ai_state(report_id, status="done", analysis=full_text.strip())
+                else:
+                    await self._update_report_ai_state(report_id, status="error", analysis="")
+                    yield "\n[AI 生成失败，请稍后重试]"
+            except asyncio.CancelledError:
+                logger.warning(f"⚠️ 报告流被客户端取消或服务中断: report_id={report_id}")
+                await self._update_report_ai_state(report_id, status="interrupted", analysis=full_text.strip())
+                raise
             except Exception as e:
                 logger.error(f"AI Stream failed: {e}")
-                yield f"\n[AI 生成失败: {e}]"
-                data["ai_status"] = "error"
-                cached.data = dict(data)
-                await db.commit()
+                yield "\n[AI 生成失败，请检查模型配置后重试]"
+                await self._update_report_ai_state(report_id, status="error", analysis=full_text.strip())
             finally:
-                try:
-                    # Ensure status is not running
-                    await db.refresh(cached)
-                    current_data = dict(cached.data or {})
-                    if current_data.get("ai_status") == "running":
-                        current_data["ai_status"] = "done"
-                        if full_text:
-                            current_data["ai_analysis"] = full_text
-                        cached.data = current_data
-                        await db.commit()
-                except Exception as e:
-                    logger.error(f"Error in finally block: {e}")
+                if not completed_normally:
+                    try:
+                        async with AsyncSessionLocal() as check_db:
+                            row = (await check_db.execute(select(ReportCache).where(ReportCache.id == report_id))).scalar_one_or_none()
+                            if row and (row.data or {}).get("ai_status") == "running":
+                                updated = dict(row.data or {})
+                                updated["ai_status"] = "interrupted"
+                                row.data = updated
+                                await check_db.commit()
+                    except Exception as e:
+                        logger.error(f"Error cleaning interrupted report status: {e}")
 
     async def generate_report_and_stream_ai(
         self,
@@ -1020,6 +722,8 @@ class ReportService:
         region: Optional[str] = None,
         source: Optional[str] = None,
         limit: Optional[int] = None,
+        *,
+        trigger_background_ai: bool = False,
     ) -> Optional[int]:
         logger.info(f"📄 后台生成报告开始: keyword={keyword or '-'}")
         data = await self._generate_analysis_data(
@@ -1052,191 +756,66 @@ class ReportService:
             return None
 
         logger.info(f"📄 报告缓存已写入: id={report_id} keyword={keyword or '-'}")
-        
-        # Only start background analysis if we have news AND it's not a keyword report (which streams on-demand)
-        # OR if we want to support background generation for all.
-        # User feedback: "Frontend sees generating, but needs refresh".
-        # This means frontend streaming is not working or not connecting to the background stream.
-        # To fix this, we disable background generation for keyword reports (interactive),
-        # so the frontend triggers it via stream_ai_analysis endpoint.
-        # But wait, if we disable it here, the status is 'pending'.
-        # The frontend sees 'pending' and calls streamAiAnalysis.
-        # stream_ai_analysis endpoint needs to handle 'pending' by STARTING generation.
-        
-        if news_count > 0 and not keyword:
-            # For global reports (usually scheduled or slow), run in background?
-            # Or just disable background for all interactive generation?
-            # Let's disable for all interactive for now to ensure streaming works.
-            # But "generate_report_and_stream_ai" implies it MIGHT be background.
-            # If we comment it out, the frontend MUST be open to generate.
-            # Let's try commenting it out as requested to fix the "stuck" issue.
-            # await self._stream_ai_analysis_to_cache(report_id)
-            pass
-        
-        # Actually, if I comment it out, existing logic in stream_ai_analysis (endpoint) needs to pick it up.
-        # Let's check stream_ai_analysis implementation again.
-        
+        if trigger_background_ai and news_count > 0:
+            asyncio.create_task(self._stream_ai_analysis_to_cache(report_id))
+
         logger.info(f"📄 后台生成报告结束: id={report_id} keyword={keyword or '-'}")
         return report_id
 
     async def _stream_ai_analysis_to_cache(self, report_id: int) -> None:
-        if not await check_db_connection(verbose=False):
-            return
-
-        async with AsyncSessionLocal() as db:
-            result = await db.execute(select(ReportCache).where(ReportCache.id == report_id))
-            cached = result.scalar_one_or_none()
-            if not cached:
-                return
-
-            data = dict(cached.data or {})
-            params = dict(data.get("params") or {})
-            keyword = (params.get("keyword") or cached.keyword or "") if cached.report_type == "keyword" else ""
-            start_date = params.get("start_date")
-            end_date = params.get("end_date")
-            category = params.get("category")
-            region = params.get("region")
-            source = params.get("source")
-
-            logger.info(f"🤖 AI 综述生成开始: report_id={report_id} keyword={keyword or '-'}")
-
-            scope_parts = []
-            if keyword:
-                scope_parts.append(f"关键词={keyword}")
-            if category and category != "all":
-                scope_parts.append(f"领域={category}")
-            if region and region != "all":
-                scope_parts.append(f"地区={region}")
-            if source and source != "all":
-                scope_parts.append(f"来源={source}")
-            scope_str = "；".join(scope_parts) if scope_parts else "全量样本"
-
-            ai_start = start_date or (datetime.now().date() - timedelta(days=0)).strftime("%Y-%m-%d")
-            ai_end = end_date or datetime.now().date().strftime("%Y-%m-%d")
-            time_range_label = f"{ai_start} 至 {ai_end}" if ai_start != ai_end else ai_end
-
-            ai_filters = self._build_news_filters(
-                keyword=keyword,
-                start_date=ai_start,
-                end_date=ai_end,
-                category=category,
-                region=region,
-                source=source,
-            )
-
-            ai_stmt = (
-                select(
-                    News.title,
-                    func.substr(News.content, 1, 1000).label("content"),
-                    News.summary,
-                    News.heat_score,
-                    News.source,
-                    News.url,
-                    News.publish_date,
+        """后台流式写入缓存（短事务 + 锁保护，不长占连接池）。"""
+        lock = self._get_stream_lock(report_id)
+        async with lock:
+            async with AsyncSessionLocal() as db:
+                cached = (await db.execute(select(ReportCache).where(ReportCache.id == report_id))).scalar_one_or_none()
+                if not cached:
+                    return
+                data = dict(cached.data or {})
+                if data.get("ai_status") == "done" and data.get("ai_analysis"):
+                    return
+                sys_prompt, usr_prompt, sample_count = await self._prepare_report_ai_prompt(
+                    db,
+                    report_type=cached.report_type,
+                    cached_keyword=cached.keyword or "",
+                    data=data,
                 )
-                .select_from(News)
-                .order_by(desc(News.heat_score), desc(News.publish_date))
-                .limit(100)
-            )
-            if ai_filters:
-                ai_stmt = ai_stmt.where(and_(*ai_filters))
-            ai_result = await db.execute(ai_stmt)
-            ai_rows = ai_result.all()
-
-            def compact_text(text: Any, max_len: int = 180) -> str:
-                t = (text or "").replace("\r", " ").replace("\n", " ").strip()
-                if len(t) > max_len:
-                    return t[:max_len] + "…"
-                return t
-
-            news_lines = []
-            for idx, (title, content, summary, heat, src, url, pub_dt) in enumerate(ai_rows, start=1):
-                body = content if content else summary
-                body_str = compact_text(body, 220)
-                title_str = compact_text(title, 80)
-                src_str = compact_text(src, 30)
-                time_str = pub_dt.isoformat() if pub_dt else ""
-                news_lines.append(
-                    f"{idx}. [热度:{(heat or 0):.1f}] [{src_str}] {title_str}\n   时间: {time_str}\n   正文: {body_str}\n   链接: {url}"
-                )
-
-            if keyword:
-                prompt = prompt_manager.get_user_prompt(
-                    "report_keyword_analysis",
-                    keyword=keyword,
-                    time_range_label=time_range_label,
-                    scope_str=scope_str,
-                    news_lines="\n\n".join(news_lines) if news_lines else "无可用新闻样本",
-                )
-            else:
-                prompt = prompt_manager.get_user_prompt(
-                    "report_global_analysis",
-                    time_range_label=time_range_label,
-                    scope_str=scope_str,
-                    news_lines="\n\n".join(news_lines) if news_lines else "无可用新闻样本",
-                )
-
-            data["ai_status"] = "running"
-            data["ai_analysis"] = ""
-            cached.data = data
-            await db.commit()
+                if sample_count == 0 or not usr_prompt:
+                    data["ai_status"] = "done"
+                    data["ai_analysis"] = "未找到相关数据，无法进行分析。"
+                    cached.data = data
+                    await db.commit()
+                    return
+                data["ai_status"] = "running"
+                data["ai_analysis"] = ""
+                cached.data = data
+                await db.commit()
 
             full_text = ""
             last_flush = monotonic()
             last_len = 0
             try:
-                logger.info(f"DEBUG: Entering stream loop for report {report_id}")
-                async for chunk in ai_service.stream_completion(prompt, route_key="REPORT"):
-                    # logger.info(f"DEBUG: Got chunk len={len(chunk)} content={chunk[:20]!r}")
+                async for chunk in ai_service.stream_completion(usr_prompt, system_prompt=sys_prompt or "", route_key="REPORT"):
                     full_text += chunk
-                    
                     if len(full_text) > 100000:
-                         logger.warning(f"⚠️ Report {report_id} AI output too long, truncated.")
-                         full_text += "\n[截断]"
-                         break
-
+                        full_text += "\n[截断]"
+                        break
                     now = monotonic()
-                    if (now - last_flush) >= 1.5 and (len(full_text) - last_len) >= 120:
-                        data["ai_analysis"] = full_text
-                        cached.data = dict(data)
-                        await db.commit()
+                    if (now - last_flush) >= 2.5 and (len(full_text) - last_len) >= 160:
+                        await self._update_report_ai_state(report_id, status="running", analysis=full_text)
                         last_flush = now
                         last_len = len(full_text)
 
                 if not full_text.strip():
-                    logger.warning(f"⚠️ AI 流式返回为空，尝试降级为非流式生成: report_id={report_id}")
-                    fallback = await ai_service.chat_completion(prompt, route_key="REPORT")
+                    fallback = await ai_service.chat_completion(usr_prompt, system_prompt=sys_prompt or "", route_key="REPORT")
                     full_text = (fallback or "").strip()
 
-                # Create a new dict to ensure SQLAlchemy detects the change
-                final_data = dict(data)
-                final_data["ai_analysis"] = full_text.strip()
-                final_data["ai_status"] = "done" if final_data["ai_analysis"] else "error"
-                cached.data = final_data
-                await db.commit()
-            except AIConfigurationError as e:
-                logger.warning(f"⚠️ AI 配置不可用: {e}")
-                data["ai_analysis"] = str(e)
-                data["ai_status"] = "error"
-                cached.data = data
-                await db.commit()
+                if full_text.strip():
+                    await self._update_report_ai_state(report_id, status="done", analysis=full_text.strip())
+                else:
+                    await self._update_report_ai_state(report_id, status="error", analysis="")
             except Exception as e:
-                logger.error(f"AI分析失败: {e}")
-                data["ai_analysis"] = (full_text.strip() or "AI 分析失败").strip()
-                data["ai_status"] = "error"
-                cached.data = data
-                await db.commit()
-            finally:
-                try:
-                    await db.refresh(cached)
-                    final_data = dict(cached.data or {})
-                    final_status = str(final_data.get("ai_status") or "")
-                    final_text = str(final_data.get("ai_analysis") or "")
-                    logger.info(
-                        f"🤖 AI 综述生成结束: report_id={report_id} status={final_status or '-'} chars={len(final_text)}"
-                    )
-                except Exception:
-                    pass
+                logger.error(f"后台 AI 综述生成失败 (report_id={report_id}): {e}")
+                await self._update_report_ai_state(report_id, status="error", analysis=full_text.strip())
 
     async def load_report(self, report_id: int) -> Optional[Dict[str, Any]]:
         """
@@ -1249,9 +828,6 @@ class ReportService:
         作用:
         - 读取指定历史报告缓存供前端渲染
         """
-        if not await check_db_connection(verbose=False):
-            return None
-
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(ReportCache).where(ReportCache.id == report_id))
             cached = result.scalar_one_or_none()
@@ -1278,28 +854,14 @@ class ReportService:
         news_ids: Optional[List[int]] = None,
         save_cache: bool = True,
     ) -> Dict[str, Any]:
-        """
-        输入:
-        - `keyword`: 关键词（为空代表全局）
-        - `start_date`/`end_date`: 起止日期（YYYY-MM-DD）
-        - `category`/`region`/`source`: 过滤条件
-        - `limit`: 取样上限
-        - `generate_ai`: 是否生成 AI 文本分析
-        - `use_cache`: 是否优先读取缓存
-
-        输出:
-        - 报告结构化数据（summary/charts/top_news/ai_analysis）
-
-        作用:
-        - 对外提供统一报告数据入口，并在条件允许时命中缓存提升性能
-        """
+        """对外提供统一报告数据入口，并在条件允许时命中缓存提升性能。"""
 
         if use_cache and not keyword and not start_date and not end_date and not category and not region and not source and not news_ids:
             now_ts = monotonic()
             if self._global_cache and (now_ts - self._global_cache[0]) <= 15:
                 return self._global_cache[2]
-            
-            if await check_db_connection(verbose=False):
+
+            try:
                 async with AsyncSessionLocal() as db:
                     t0 = monotonic()
                     stmt = (
@@ -1329,6 +891,8 @@ class ReportService:
                         logger.info(f"📖 读取全局报告数据库缓存 ({kw or '未知'}) {elapsed_ms}ms")
                         self._global_cache = (monotonic(), str(kw or ""), data)
                         return data
+            except Exception as e:
+                logger.warning(f"读取全局报告缓存失败，回退实时计算: {e}")
 
         data = await self._generate_analysis_data(
             keyword,
@@ -1407,56 +971,19 @@ class ReportService:
 
         if news_ids is not None and not news_ids:
             return empty_result(msg="未找到相关数据")
-        if not await check_db_connection(verbose=False):
-            return empty_result()
-
         async with AsyncSessionLocal() as db:
-            # 优化：延迟加载大字段（content, embedding），显著降低内存占用
-            stmt = select(News).options(
-                defer(News.content),
-                defer(News.embedding)
+            filters = self._build_news_filters(
+                keyword=keyword,
+                start_date=start_date,
+                end_date=end_date,
+                category=category,
+                region=region,
+                source=source,
+                news_ids=news_ids,
             )
-            filters = []
-
-            if news_ids:
-                filters.append(News.id.in_(news_ids))
-            if keyword:
-                parts = re.split(r"[\s,，、/|;；]+|及|与", keyword)
-                terms = [p.strip() for p in parts if p and p.strip()]
-                if len(terms) > 1:
-                    filters.append(or_(*[News.title.ilike(f"%{t}%") for t in terms]))
-                else:
-                    filters.append(News.title.ilike(f"%{keyword}%"))
-            if category and category != "all":
-                if "," in category:
-                    filters.append(News.category.in_(category.split(",")))
-                else:
-                    filters.append(News.category == category)
-            if region and region != "all":
-                selected_regions = region.split(",")
-                region_conditions = [News.region.ilike(f"%{r}%") for r in selected_regions]
-                filters.append(or_(*region_conditions))
-            if source and source != "all":
-                if "," in source:
-                    filters.append(News.source.in_(source.split(",")))
-                else:
-                    filters.append(News.source == source)
-            if start_date:
-                try:
-                    s_dt = datetime.strptime(start_date, "%Y-%m-%d")
-                    filters.append(News.publish_date >= s_dt)
-                except Exception:
-                    pass
-            if end_date:
-                try:
-                    e_dt = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
-                    filters.append(News.publish_date < e_dt)
-                except Exception:
-                    pass
 
             count_stmt = select(func.count()).select_from(News)
             if filters:
-                # stmt = stmt.where(and_(*filters))  <-- REMOVED: stmt is not defined yet for charts
                 count_stmt = count_stmt.where(and_(*filters))
 
             real_total_count = await db.scalar(count_stmt) or 0
@@ -1464,9 +991,7 @@ class ReportService:
             if real_total_count == 0:
                 return empty_result(msg="未找到相关数据")
 
-            # -------------------------------------------------------------------------
             # 2. 统计指标 (聚合查询，不加载对象)
-            # -------------------------------------------------------------------------
             stats_stmt = select(
                 func.avg(News.heat_score),
                 func.max(News.heat_score),
@@ -1482,11 +1007,14 @@ class ReportService:
             max_heat = float(max_heat or 0)
             time_range = f"{(min_date or datetime.now()).strftime('%Y-%m-%d')} ~ {(max_date or datetime.now()).strftime('%Y-%m-%d')}"
 
-            # -------------------------------------------------------------------------
-            # 3. 情感分布 (聚合查询)
-            # -------------------------------------------------------------------------
+            # 3. 情感分布 (同时统计非空 sentiment_score 数量以精确计算均分)
             sentiment_stmt = (
-                select(News.sentiment_label, func.count(), func.avg(News.sentiment_score))
+                select(
+                    News.sentiment_label,
+                    func.count(),
+                    func.avg(News.sentiment_score),
+                    func.count(News.sentiment_score),
+                )
                 .group_by(News.sentiment_label)
             )
             if filters:
@@ -1499,12 +1027,12 @@ class ReportService:
             total_score_sum = 0.0
             total_score_count = 0
             
-            for label, count, avg_score in sent_rows:
+            for label, count, avg_score, score_cnt in sent_rows:
                 l_str = label if label in sentiment_counts else "中立"
-                sentiment_counts[l_str] += count
-                if avg_score is not None:
-                    total_score_sum += float(avg_score) * count
-                    total_score_count += count
+                sentiment_counts[l_str] += int(count or 0)
+                if avg_score is not None and score_cnt:
+                    total_score_sum += float(avg_score) * int(score_cnt)
+                    total_score_count += int(score_cnt)
 
             sentiment_idx = (total_score_sum / total_score_count) if total_score_count else 50.0
             risk_count = sentiment_counts["负面"]
@@ -1737,27 +1265,15 @@ class ReportService:
                     scope_parts = []
                     if keyword:
                         scope_parts.append(f"关键词={keyword}")
-                    if category and category != "all":
-                        scope_parts.append(f"领域={category}")
-                    if region and region != "all":
-                        scope_parts.append(f"地区={region}")
-                    if source and source != "all":
-                        scope_parts.append(f"来源={source}")
-                    scope_str = "；".join(scope_parts) if scope_parts else "全量样本"
-
-                    # AI 分析的时间范围 logic optimization
-                    ai_start = start_date if start_date else (max_date.date() - timedelta(days=0)).strftime("%Y-%m-%d")
-                    ai_end = end_date if end_date else max_date.date().strftime("%Y-%m-%d")
-                    
-                    time_range_label = f"{ai_start} 至 {ai_end}" if ai_start != ai_end else ai_end
-
+                    scope_str = build_report_scope_label(keyword=keyword, category=category, region=region, source=source)
                     ai_filters = self._build_news_filters(
                         keyword=keyword,
-                        start_date=ai_start,
-                        end_date=ai_end,
+                        start_date=start_date,
+                        end_date=end_date,
                         category=category,
                         region=region,
                         source=source,
+                        news_ids=news_ids,
                     )
 
                     ai_stmt = (
@@ -1777,46 +1293,42 @@ class ReportService:
                     if ai_filters:
                         ai_stmt = ai_stmt.where(and_(*ai_filters))
 
-                    ai_result = await db.execute(ai_stmt)
-                    ai_rows = ai_result.all()
-
-                    def compact_text(text: Any, max_len: int = 180) -> str:
-                        t = (text or "").replace("\r", " ").replace("\n", " ").strip()
-                        if len(t) > max_len:
-                            return t[:max_len] + "…"
-                        return t
-
-                    news_lines = []
-                    for idx, (title, content, summary, heat, src, url, pub_dt) in enumerate(ai_rows, start=1):
-                        body = content if content else summary
-                        body_str = compact_text(body, 220)
-                        title_str = compact_text(title, 80)
-                        src_str = compact_text(src, 30)
-                        time_str = pub_dt.isoformat() if pub_dt else ""
-                        news_lines.append(
-                            f"{idx}. [热度:{(heat or 0):.1f}] [{src_str}] {title_str}\n   时间: {time_str}\n   正文: {body_str}\n   链接: {url}"
-                        )
-
-                    # --- AI 提示词分流逻辑 ---
-                    # 场景1：关键词深度分析 (Keyword Depth Analysis)
-                    if keyword:
-                        prompt = prompt_manager.get_user_prompt(
-                            "report_keyword_analysis",
-                            keyword=keyword,
-                            time_range_label=time_range_label,
-                            scope_str=scope_str,
-                            news_lines="\n\n".join(news_lines) if news_lines else "无可用新闻样本"
-                        )
-                    # 场景2：全局/大盘综述 (Global Overview)
-                    else:
-                        prompt = prompt_manager.get_user_prompt(
-                            "report_global_analysis",
-                            time_range_label=time_range_label,
-                            scope_str=scope_str,
-                            news_lines="\n\n".join(news_lines) if news_lines else "无可用新闻样本"
-                        )
-
-                    ai_analysis = await ai_service.chat_completion(prompt, route_key="REPORT")
+                    ai_rows = (await db.execute(ai_stmt)).all()
+                    time_range_label = resolve_report_time_label(
+                        start_date=start_date,
+                        end_date=end_date,
+                        summary_time_range=time_range,
+                        sample_dates=(row[6] for row in ai_rows),
+                    )
+                    partial_report = {
+                        "summary": {
+                            "total": int(real_total_count or 0),
+                            "avg_heat": float(avg_heat),
+                            "sentiment_idx": float(sentiment_idx),
+                            "risk_count": int(risk_count),
+                            "time_range": time_range,
+                        },
+                        "charts": {
+                            "sentiment_dist": sentiment_dist,
+                            "source": source_dist,
+                        },
+                    }
+                    stats_summary = build_report_stats_summary(partial_report, sample_count=len(ai_rows))
+                    news_lines = format_report_news_samples(ai_rows)
+                    sys_prompt, usr_prompt = build_report_ai_prompts(
+                        keyword=keyword,
+                        time_range_label=time_range_label,
+                        scope_str=scope_str,
+                        stats_summary=stats_summary,
+                        news_lines=news_lines,
+                        sample_count=len(ai_rows),
+                    )
+                    ai_result_text = await ai_service.chat_completion(
+                        usr_prompt,
+                        system_prompt=sys_prompt,
+                        route_key="REPORT",
+                    )
+                    ai_analysis = ai_result_text if ai_result_text else "AI 分析失败"
                 except Exception as e:
                     logger.error(f"AI分析失败: {e}")
                     ai_analysis = "AI 分析失败"
@@ -1831,7 +1343,8 @@ class ReportService:
                     "category": category,
                     "region": region,
                     "source": source,
-                    "limit": limit
+                    "limit": limit,
+                    "news_ids": news_ids,
                 },
                 "summary": {
                     "total": int(real_total_count or 0),
@@ -1966,23 +1479,14 @@ class ReportService:
             end_date=end_date,
             category=category,
             region=region,
-            source=None,
+            source=source,
             limit=None,
             generate_ai=False,
             use_cache=False,
+            save_cache=False,
         )
 
         charts = data.get("charts", {})
-        if type == "source":
-            return charts.get("source", [])
-        if type == "sentiment":
-            return {
-                "sentiment_dist": charts.get("sentiment_dist", []),
-                "neg_keywords": charts.get("neg_keywords", []),
-                "pos_keywords": charts.get("pos_keywords", []),
-            }
-        if type == "list":
-            return data.get("top_news", [])
         return charts.get(type, {})
 
 

@@ -2,7 +2,7 @@
 
 # TrendSonar
 
-Current Version: **v0.2.8**
+Current Version: **v0.2.9**
 
 TrendSonar is a web tool designed for news aggregation, event deduplication, topic tracking, public opinion reporting, and news agent Q&A. It continuously fetches content from configured news sources, leveraging Embedding, OpenAI-compatible LLMs, Crawl4AI/Playwright for content fetching and structured analysis, to cluster, summarize, categorize, perform sentiment analysis, extract keywords/entities, organize topics, and generate reports.
 
@@ -211,7 +211,7 @@ python main.py --config /path/to/config.yaml
 
 ## Configuration Guide
 
-Config loading priority: init parameters, `config.yaml`, environment variables, `.env`, file secrets. Default is `config.yaml` in the project root, or specify via `TRENDSONAR_CONFIG` env var or `--config` startup param.
+Config loading priority: init parameters, environment variables, `.env`, `config.yaml`, file secrets (environment variables override YAML for container deployments). Default is `config.yaml` in the project root, or specify via `TRENDSONAR_CONFIG` env var or `--config` startup param.
 
 Common config items:
 
@@ -239,6 +239,8 @@ Common config items:
 | `DATA_CLEANUP_*` | Auto cleanup config for low-heat historical news |
 | `TOPIC_*` | Topic generation, matching, update time window, and quality control |
 | `TOPIC_DISCOVERY_*` | v0.2.8 topic candidate cluster discovery and AI batch review parameters |
+| `TRUSTED_PROXY_IPS` | Comma-separated trusted reverse-proxy IPs/CIDRs allowed to supply `X-Forwarded-For` |
+| `SSRF_ALLOWLIST` | Comma-separated internal host/CIDR allowlist for web crawling and custom HTTP tools (non-global IPs blocked by default) |
 
 `AI_ROUTE` example:
 
@@ -300,7 +302,7 @@ Admin panel news source tests do not write to the database, suitable for checkin
 | `GET /api/report/analysis` | Report analysis data |
 | `GET /api/report/term-analysis` | Term analysis |
 | `GET /api/chat` | RAG Q&A based on news database |
-| `GET /api/agent/chat` | Agent tool call Q&A stream |
+| `POST /api/agent/chat` | Agent tool call Q&A stream (JSON body, IP rate-limited) |
 | `POST /api/trigger_crawl` | Admin manual trigger for full process |
 
 Admin endpoints require login or admin authentication, including config read/write, source maintenance, log viewing, task status, AI connectivity tests, agent tool maintenance, etc.
@@ -318,7 +320,7 @@ Upon startup, the app initializes the database and starts scheduled tasks. Defau
 7. Refresh topics at configured intervals.
 8. Clean up low-heat historical data per config.
 
-Additionally, the scheduler generates final daily, weekly, and monthly report caches at specific times. After the full-process task completes, the service attempts to restart per current logic to free memory.
+Additionally, the scheduler generates final daily, weekly, and monthly report caches during end-of-period windows and invalidates runtime caches automatically after each cycle without force-restarting the process.
 
 ## Usage Recommendations
 
@@ -355,6 +357,7 @@ If you need to expand RSS or hot news sources, refer to:
 
 ## Changelog
 
+- **v0.2.9**: Full-stack security hardening, performance, and stability release: added admin auth guards on prompts/topic refresh/admin routes, IP rate limiting on public AI endpoints, global SSRF protection (`SSRF_ALLOWLIST`, `TRUSTED_PROXY_IPS`), site-wide DOMPurify XSS sanitization, and `POST /api/agent/chat`; refactored crawler session reuse & browser lifecycle (eliminating nested Chromium leaks), added source circuit breaker and composite DB indexes, and removed forced per-cycle restarts; unified AI JSON/bool parsing, tightened clustering/topic/search accuracy, modularized large frontend/backend files, and fixed admin source toggle persistence, modal ESC layering, and chart race conditions.
 - **v0.2.8**: Enhanced news agent capabilities, added web search, web content fetching, news image generation, and admin custom HTTP tools; optimized news source card management, health status display, AI connectivity testing, log viewing, topic candidate cluster discovery, and AI batch review parameters; strengthened report term analysis, topic trends, and news detail experience.
 - **v0.2.7**: Optimized news details, similar news retrieval, report interaction, and admin config experience.
 - **v0.2.6**: Refactored UI visual styles, optimized performance, prompts, and topic generation logic.

@@ -6,29 +6,31 @@
 - `get_regions`: 获取地区列表
 """
 
+import asyncio
 import io
 import os
 import time as perf_time
-from copy import deepcopy
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from app.core.database import get_db
+from app.core.database import AsyncSessionLocal, get_db
 from app.core.logger import logger
 from app.models.news import News
+from app.services.admin_service import is_admin_request
 from app.services.ai_service import ai_service
 from app.services.crawler_service import crawler_service
 from app.services.news_title_service import refine_news_title_if_needed
 from app.services.similar_news_service import find_similar_news
 from app.utils.news_query import build_news_query_filters, serialize_news_item
 from app.utils.news_search import semantic_news_search
+from app.utils.rate_limit import enforce_rate_limit
 from app.utils.summary_material import build_summary_generation_input, get_existing_summary_material
 from app.utils.ttl_cache import TtlMemoryCache
 from app.utils.tools import normalize_regions_to_countries
@@ -46,6 +48,13 @@ _SIMILAR_NEWS_CACHE = TtlMemoryCache[dict[str, Any]](
     ttl_seconds=_SIMILAR_NEWS_CACHE_TTL_SECONDS,
     max_size=256,
 )
+
+
+def clear_news_api_caches() -> None:
+    """清理新闻筛选项、搜索结果与相似新闻进程内缓存，防止流水线入库后长期展示旧数据。"""
+    _FILTER_CACHE.clear()
+    _NEWS_SEARCH_CACHE.clear()
+    _SIMILAR_NEWS_CACHE.clear()
 
 
 def _clean_cache_part(value: Any) -> str:
@@ -303,9 +312,7 @@ async def get_news(
         )
         cached = _NEWS_SEARCH_CACHE.get(cache_key)
         if cached is not None:
-            payload = deepcopy(cached)
-            payload["cached"] = True
-            return payload
+            return {**cached, "cached": True}
 
         first_pages = page <= 3
         search_result = await semantic_news_search(
@@ -468,9 +475,7 @@ async def get_similar_news(news_id: int, db: AsyncSession = Depends(get_db)):
     cache_key = (news_id, 10)
     cached = _SIMILAR_NEWS_CACHE.get(cache_key)
     if cached is not None:
-        payload = deepcopy(cached)
-        payload["cached"] = True
-        return payload
+        return {**cached, "cached": True}
 
     search_result = await find_similar_news(db, news, limit=10)
 
@@ -486,32 +491,44 @@ async def get_similar_news(news_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/generate_summary/{news_id}")
-async def api_generate_summary(news_id: int, db: AsyncSession = Depends(get_db)):
+async def api_generate_summary(news_id: int, request: Request):
     """
     输入:
     - `news_id`: 新闻 ID
-    - `db`: 数据库会话（依赖注入）
+    - `request`: 请求对象（用于鉴权与限流）
 
     输出:
     - 生成的摘要文本
 
     作用:
-    - 为指定新闻补抓正文并生成 AI 摘要，同时更新向量用于检索
+    - 以短事务读出新闻后释放 DB 连接，再执行正文补抓与 AI 摘要生成，最后短事务写回，
+      避免跨网络/Playwright 长占数据库连接；访客受速率限制且仅可为尚无 AI 摘要的新闻生成。
     """
 
-    news = await db.get(News, news_id)
-    if not news:
-        raise HTTPException(status_code=404)
+    enforce_rate_limit(request, scope="generate_summary", limit=10, window_seconds=300)
+    is_admin = is_admin_request(request)
 
+    # 1. 短事务读取基础数据
+    async with AsyncSessionLocal() as read_db:
+        news = await read_db.get(News, news_id)
+        if not news:
+            raise HTTPException(status_code=404, detail="新闻不存在")
+        if news.is_ai_summary and (news.summary or "").strip() and not is_admin:
+            return {"summary": news.summary, "cached": True}
+
+        news_title = news.title or ""
+        news_url = news.url or ""
+        original_summary = (news.summary or "").strip()
+        main_content = (news.content or "").strip()
+        news_sources = list(news.sources or [])
+
+    # 2. 脱离数据库会话执行抓取与 AI 调用
     full_content = ""
-
-    original_summary = (news.summary or "").strip()
-    main_content = (news.content or "").strip()
+    fetched_main_content = ""
     summary_material = get_existing_summary_material(original_summary)
-    if not main_content and not summary_material:
-        main_content = await crawler_service.crawl_content(news.url) or ""
-        if main_content:
-            news.content = main_content
+    if not main_content and not summary_material and news_url:
+        fetched_main_content = await crawler_service.crawl_content(news_url, enforce_public_url=True) or ""
+        main_content = fetched_main_content
 
     main_input = build_summary_generation_input(
         content=main_content,
@@ -520,35 +537,50 @@ async def api_generate_summary(news_id: int, db: AsyncSession = Depends(get_db))
     if not main_input:
         return {"summary": "抓取失败，内容过短"}
 
-    full_content += f"【主报道】{news.title}\n{main_input}\n\n"
+    full_content += f"【主报道】{news_title}\n{main_input}\n\n"
 
-    if news.sources and len(news.sources) > 1:
-        for src in news.sources:
-            if src.get("url") == news.url:
+    if len(news_sources) > 1:
+        for src in news_sources[:6]:
+            src_url = (src or {}).get("url") or ""
+            if not src_url or src_url == news_url:
                 continue
-            sub_content = await crawler_service.crawl_content(src["url"])
+            sub_content = await crawler_service.crawl_content(src_url, enforce_public_url=True)
             if sub_content:
                 full_content += f"【关联报道: {src.get('name')}】\n{sub_content}\n\n"
                 if len(full_content) > 100000:
                     full_content = full_content[:100000] + "\n...(截断)..."
                     break
 
-    summary = await ai_service.generate_summary(news.title, full_content)
-    news.summary = summary
-    news.is_ai_summary = True
-    await refine_news_title_if_needed(news, summary=summary or "", content=full_content, ai=ai_service)
+    summary = await ai_service.generate_summary(news_title, full_content)
+    if not summary or summary.startswith("AI 服务暂时不可用"):
+        raise HTTPException(status_code=503, detail="AI 摘要服务暂时不可用，请稍后重试")
 
+    new_embedding = None
     try:
-        txt_to_embed = f"{news.title} {summary} {full_content[:1000]}"
+        txt_to_embed = f"{news_title} {summary}".strip()
         embs = await ai_service.get_embeddings([txt_to_embed])
         if embs and embs[0]:
-            news.embedding = embs[0]
+            new_embedding = embs[0]
     except Exception:
         pass
 
-    db.add(news)
-    await db.commit()
+    # 3. 短事务回写结果
+    async with AsyncSessionLocal() as write_db:
+        news_row = await write_db.get(News, news_id)
+        if not news_row:
+            raise HTTPException(status_code=404, detail="新闻不存在")
+        if fetched_main_content:
+            news_row.content = fetched_main_content
+        news_row.summary = summary
+        news_row.is_ai_summary = True
+        await refine_news_title_if_needed(news_row, summary=summary, content=full_content, ai=ai_service)
+        if new_embedding is not None:
+            news_row.embedding = new_embedding
+        write_db.add(news_row)
+        await write_db.commit()
+
     _SIMILAR_NEWS_CACHE.delete((news_id, 10))
+    _NEWS_SEARCH_CACHE.clear()
     return {"summary": summary}
 
 
@@ -613,6 +645,7 @@ async def generate_news_image(date: str, db: AsyncSession = Depends(get_db)):
 
     stmt = (
         select(News)
+        .options(defer(News.content), defer(News.embedding))
         .where(News.publish_date >= start, News.publish_date <= end)
         .order_by(desc(News.heat_score))
         .limit(20)
@@ -623,104 +656,107 @@ async def generate_news_image(date: str, db: AsyncSession = Depends(get_db)):
     if not news_list:
         raise HTTPException(status_code=404, detail="No news found for this date")
 
-    try:
-        font_path = "simhei.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
-        if not os.path.exists(font_path) and os.name != "nt":
-            possible_fonts = ["./font.ttf"]
-            for p in possible_fonts:
-                if os.path.exists(p):
-                    font_path = p
-                    break
+    serialized_items = [
+        {
+            "title": (n.title or "").replace("\n", "。").replace("\r", ""),
+            "summary": (n.summary or "暂无摘要").replace("\n", "。").replace("\r", ""),
+            "pub_time": n.publish_date.strftime("%m-%d %H:%M") if n.publish_date else "--",
+            "related_count": len(n.sources) if isinstance(n.sources, list) else 1,
+            "heat": float(n.heat_score or 0.0),
+        }
+        for n in news_list
+    ]
 
-        if os.path.exists("font.ttf"):
-            font_path = "font.ttf"
+    def _render_poster_sync() -> bytes:
+        try:
+            font_path = "simhei.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
+            if not os.path.exists(font_path) and os.name != "nt":
+                for p in ("./font.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"):
+                    if os.path.exists(p):
+                        font_path = p
+                        break
+            if os.path.exists("font.ttf"):
+                font_path = "font.ttf"
 
-        title_font = ImageFont.truetype(font_path, 40)
-        news_title_font = ImageFont.truetype(font_path, 30)
-        summary_font = ImageFont.truetype(font_path, 24)
-        meta_font = ImageFont.truetype(font_path, 20)
-    except Exception:
-        title_font = ImageFont.load_default()
-        news_title_font = ImageFont.load_default()
-        summary_font = ImageFont.load_default()
-        meta_font = ImageFont.load_default()
+            title_font = ImageFont.truetype(font_path, 40)
+            news_title_font = ImageFont.truetype(font_path, 30)
+            summary_font = ImageFont.truetype(font_path, 24)
+            meta_font = ImageFont.truetype(font_path, 20)
+        except Exception:
+            title_font = ImageFont.load_default()
+            news_title_font = ImageFont.load_default()
+            summary_font = ImageFont.load_default()
+            meta_font = ImageFont.load_default()
 
-    width = 900
-    padding = 50
-    header_height = 140
+        width = 900
+        padding = 50
+        header_height = 140
 
-    def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int):
-        lines = []
-        if not text:
+        def _measure_char(ch: str, font: ImageFont.ImageFont) -> float:
+            if hasattr(font, "getlength"):
+                return float(font.getlength(ch))
+            bbox = font.getbbox(ch)
+            return float(bbox[2] - bbox[0])
+
+        def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
+            lines: list[str] = []
+            if not text:
+                return lines
+            current_line: list[str] = []
+            current_w = 0.0
+            for char in text:
+                cw = _measure_char(char, font)
+                if current_line and current_w + cw > max_width:
+                    lines.append("".join(current_line))
+                    current_line = [char]
+                    current_w = cw
+                else:
+                    current_line.append(char)
+                    current_w += cw
+            if current_line:
+                lines.append("".join(current_line))
             return lines
-        current_line = ""
-        for char in text:
-            test_line = current_line + char
-            bbox = font.getbbox(test_line)
-            w = bbox[2] - bbox[0]
-            if w <= max_width:
-                current_line = test_line
-            else:
-                lines.append(current_line)
-                current_line = char
-        if current_line:
-            lines.append(current_line)
-        return lines
 
-    layout_items = []
-    total_height = header_height + 20
+        layout_items = []
+        total_height = header_height + 20
+        content_width = width - padding * 2 - 40
 
-    for idx, news in enumerate(news_list):
-        item_h = 0
+        for item in serialized_items:
+            title_lines = wrap_text(item["title"], news_title_font, content_width)
+            summary_lines = wrap_text(item["summary"], summary_font, content_width)
+            item_h = 30 + len(title_lines) * 40 + 20 + len(summary_lines) * 32 + 60
+            layout_items.append({"item": item, "title_lines": title_lines, "summary_lines": summary_lines, "height": item_h})
+            total_height += item_h + 20
 
-        clean_title = news.title.replace("\n", "。").replace("\r", "") if news.title else ""
-        clean_summary = news.summary.replace("\n", "。").replace("\r", "") if news.summary else "暂无摘要"
+        image = Image.new("RGB", (width, total_height), color="#f3f4f6")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([(0, 0), (width, header_height)], fill="#ffffff")
+        draw.text((padding, 50), f"TrendSonar - {title_suffix}", font=title_font, fill="#1f2937")
 
-        title_lines = wrap_text(clean_title, news_title_font, width - padding * 2 - 40)
-        item_h += 30 + len(title_lines) * 40
+        y = header_height + 20
+        for block in layout_items:
+            info = block["item"]
+            card_h = block["height"]
+            draw.rectangle([(padding, y), (width - padding, y + card_h)], fill="#ffffff", outline="#e5e7eb", width=1)
 
-        summary_lines = wrap_text(clean_summary, summary_font, width - padding * 2 - 40)
-        item_h += 20 + len(summary_lines) * 32
+            ty = y + 30
+            for line in block["title_lines"]:
+                draw.text((padding + 20, ty), line, font=news_title_font, fill="#111827")
+                ty += 40
 
-        item_h += 40 + 20
+            sy = ty + 10
+            for line in block["summary_lines"]:
+                draw.text((padding + 20, sy), line, font=summary_font, fill="#4b5563")
+                sy += 32
 
-        layout_items.append({"news": news, "title_lines": title_lines, "summary_lines": summary_lines, "height": item_h})
-        total_height += item_h + 20
+            meta_y = y + card_h - 40
+            meta_text = f"时间: {info['pub_time']}   |   热度: {info['heat']:.1f}   |   相关报道: {info['related_count']}"
+            draw.text((padding + 20, meta_y), meta_text, font=meta_font, fill="#ef4444")
+            y += card_h + 20
 
-    image = Image.new("RGB", (width, total_height), color="#f3f4f6")
-    draw = ImageDraw.Draw(image)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
 
-    draw.rectangle([(0, 0), (width, header_height)], fill="#ffffff")
-    draw.text((padding, 50), f"TrendSonar - {title_suffix}", font=title_font, fill="#1f2937")
-
-    y = header_height + 20
-
-    for idx, item in enumerate(layout_items):
-        news = item["news"]
-        card_h = item["height"]
-
-        draw.rectangle([(padding, y), (width - padding, y + card_h)], fill="#ffffff", outline="#e5e7eb", width=1)
-
-        ty = y + 30
-        for line in item["title_lines"]:
-            draw.text((padding + 20, ty), line, font=news_title_font, fill="#111827")
-            ty += 40
-
-        sy = ty + 10
-        for line in item["summary_lines"]:
-            draw.text((padding + 20, sy), line, font=summary_font, fill="#4b5563")
-            sy += 32
-
-        meta_y = y + card_h - 40
-        pub_time = news.publish_date.strftime("%m-%d %H:%M")
-        related_count = len(news.sources)
-        meta_text = f"时间: {pub_time}   |   热度: {news.heat_score:.1f}   |   相关报道: {related_count}"
-
-        draw.text((padding + 20, meta_y), meta_text, font=meta_font, fill="#ef4444")
-
-        y += card_h + 20
-
-    img_byte_arr = io.BytesIO()
-    image.save(img_byte_arr, format="PNG")
-    img_bytes = img_byte_arr.getvalue()
+    img_bytes = await asyncio.to_thread(_render_poster_sync)
     return Response(content=img_bytes, media_type="image/png")

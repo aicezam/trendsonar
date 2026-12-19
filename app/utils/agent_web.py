@@ -11,6 +11,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 import aiohttp
 from bs4 import BeautifulSoup
 
+from app.core.config import get_settings
+
+MAX_WEB_SEARCH_BYTES = 2 * 1024 * 1024
+
 
 SEARCH_ENDPOINTS = (
     {"name": "duckduckgo", "url": "https://html.duckduckgo.com/html/", "params": {"kl": "wt-wt"}},
@@ -29,30 +33,128 @@ DEFAULT_WEB_HEADERS = {
 }
 
 
+def _get_ssrf_allowlist() -> list[str]:
+    raw = (get_settings().SSRF_ALLOWLIST or "").strip()
+    if not raw:
+        return []
+    return [item.strip().lower() for item in raw.split(",") if item.strip()]
+
+
+def _is_host_or_ip_allowlisted(host: str, ip_str: str = "") -> bool:
+    allowlist = _get_ssrf_allowlist()
+    if not allowlist:
+        return False
+    clean_host = (host or "").strip().lower()
+    candidate_ip = (ip_str or clean_host).strip()
+    ip_obj = None
+    if candidate_ip:
+        try:
+            parsed_ip = ipaddress.ip_address(candidate_ip)
+            if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped:
+                parsed_ip = parsed_ip.ipv4_mapped
+            ip_obj = parsed_ip
+        except ValueError:
+            ip_obj = None
+
+    for entry in allowlist:
+        if entry == clean_host or (entry.startswith(".") and clean_host.endswith(entry)):
+            return True
+        if ip_obj is not None:
+            try:
+                if "/" in entry:
+                    if ip_obj in ipaddress.ip_network(entry, strict=False):
+                        return True
+                elif ip_obj == ipaddress.ip_address(entry):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _is_blocked_ip(value: str) -> bool:
     """
     输入:
     - `value`: IP 字符串
 
     输出:
-    - 是否属于不应由智能体访问的地址
+    - 是否属于非公网或禁止访问的地址
 
     作用:
-    - 阻止网页抓取工具访问本机、内网、链路本地和保留地址，降低 SSRF 风险。
+    - 基于 `not ip.is_global` 统一拦截本机、RFC1918 内网、链路本地、CGNAT(含 100.100.100.200 阿里云元数据)、
+      组播、保留地址及 IPv4-mapped IPv6 地址，降低 SSRF 风险。
     """
 
     try:
         ip = ipaddress.ip_address(value)
     except ValueError:
         return False
-    return bool(
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not ip.is_global
+
+
+def validate_http_url(url: str, *, allow_userinfo: bool = False) -> str:
+    """
+    输入:
+    - `url`: 待校验 URL
+    - `allow_userinfo`: 是否允许 `user:pass@host` 形式
+
+    输出:
+    - 去除首尾空白后的合法 http/https URL
+
+    作用:
+    - 严格拦截 `file://`、`javascript:`、`data:` 等非 HTTP 协议，防止浏览器抓取读取本地文件或触发注入。
+    """
+
+    clean_url = str(url or "").strip()
+    parsed = urlparse(clean_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL 必须是合法的 http/https 地址")
+    if not allow_userinfo and (parsed.username or parsed.password):
+        raise ValueError("URL 不允许包含认证信息")
+    return clean_url
+
+
+async def read_limited_bytes(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes:
+    """
+    输入:
+    - `resp`: aiohttp 响应对象
+    - `max_bytes`: 允许读取的最大字节数
+
+    输出:
+    - 截断或完整响应字节串
+
+    作用:
+    - 以流式方式读取 HTTP 响应体，防止超大文件或压缩炸弹耗尽容器内存。
+    """
+
+    content_length = resp.headers.get("Content-Length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise ValueError(f"响应体过大（超过 {max_bytes} 字节上限）")
+        except ValueError as exc:
+            if "响应体过大" in str(exc):
+                raise
+
+    if hasattr(resp, "content") and hasattr(resp.content, "iter_chunked"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.content.iter_chunked(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                remain = max_bytes - (total - len(chunk))
+                if remain > 0:
+                    chunks.append(chunk[:remain])
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    if hasattr(resp, "read"):
+        raw = await resp.read()
+        return raw[:max_bytes] if isinstance(raw, (bytes, bytearray)) else bytes(raw)[:max_bytes]
+    text = await resp.text()
+    return str(text or "").encode("utf-8")[:max_bytes]
 
 
 def _decode_duckduckgo_href(href: str) -> str:
@@ -94,24 +196,26 @@ def compact_web_text(value: Any, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
-async def ensure_public_web_url(url: str) -> str:
+async def ensure_public_web_url(url: str, *, respect_allowlist: bool = True) -> str:
     """
     输入:
     - `url`: 待访问网页地址
+    - `respect_allowlist`: 是否放行环境变量 `SSRF_ALLOWLIST` 中显式配置的内网主机/网段
 
     输出:
     - 校验后的 URL
 
     作用:
-    - 仅允许智能体访问公开 http/https 地址，避免读取容器内网或本机服务。
+    - 仅允许访问公开 http/https 地址（或显式白名单内网服务），阻止本机、私有网段与云元数据 SSRF。
     """
 
-    clean_url = str(url or "").strip()
+    clean_url = validate_http_url(url)
     parsed = urlparse(clean_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("网页工具 URL 必须是合法的 http/https 地址")
+    host = (parsed.hostname or "").lower()
 
-    host = parsed.hostname.lower()
+    if respect_allowlist and _is_host_or_ip_allowlisted(host):
+        return clean_url
+
     if host in BLOCKED_WEB_HOSTS or _is_blocked_ip(host):
         raise ValueError("网页工具禁止访问本机、内网或元数据地址")
 
@@ -121,7 +225,7 @@ async def ensure_public_web_url(url: str) -> str:
         raise ValueError(f"网页工具无法解析目标域名: {host}") from exc
     for info in infos:
         address = info[4][0]
-        if _is_blocked_ip(address):
+        if _is_blocked_ip(address) and not (respect_allowlist and _is_host_or_ip_allowlisted(host, address)):
             raise ValueError("网页工具禁止访问解析到本机或内网的地址")
     return clean_url
 
@@ -153,10 +257,11 @@ async def simple_web_search(q: str, *, limit: int = 5, timeout_seconds: int = SE
             params = {"q": query, **dict(endpoint.get("params") or {})}
             try:
                 async with session.get(str(endpoint["url"]), params=params) as resp:
-                    html = await resp.text(errors="ignore")
                     if resp.status >= 400:
                         errors.append(f"{source}: HTTP {resp.status}")
                         continue
+                    raw = await read_limited_bytes(resp, MAX_WEB_SEARCH_BYTES)
+                    html = raw.decode(resp.charset or "utf-8", errors="ignore")
             except Exception as exc:
                 message = str(exc) or exc.__class__.__name__
                 errors.append(f"{source}: {message}")

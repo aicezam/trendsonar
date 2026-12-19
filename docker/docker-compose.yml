@@ -7,6 +7,11 @@ services:
     image: instarsea/trendsonar
     container_name: trendsonar
     restart: always
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    # 如宿主机挂载目录已调整属主，可启用非 root 运行：
+    # user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8193:8193"
     volumes:
@@ -17,5 +22,9 @@ services:
       # - ./app:/app/app
     environment:
       - TZ=Asia/Shanghai
-      # 管理员初始密码 (请在生产环境中修改)
-      - ADMIN_PASSWORD=admin123456
+      # 管理员密码：请在同级 .env 文件或部署环境中显式设置强密码（严禁使用弱口令）
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?请在 .env 或环境变量中设置 ADMIN_PASSWORD}
+      # 若部署在可信反向代理后，可配置代理 IP/网段（逗号分隔），用于识别真实客户端 IP
+      # - TRUSTED_PROXY_IPS=172.16.0.0/12,127.0.0.1
+      # 若需抓取内网 RSSHub / 自建模型服务，可通过白名单显式放行（逗号分隔 Host 或 CIDR）
+      # - SSRF_ALLOWLIST=192.168.1.0/24,host.docker.internal

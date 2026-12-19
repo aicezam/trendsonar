@@ -14,11 +14,13 @@ import asyncio
 import errno
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import signal
 import shutil
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -31,16 +33,49 @@ from app.core.config import CONFIG_PATH, get_settings
 
 _ADMIN_COOKIE_NAME = "trendsonar_admin_token"
 _TOKEN_TTL_SECONDS = 12 * 60 * 60
+_MAX_TOKENS = 256
 _TOKENS: Dict[str, float] = {}
 _LOGIN_FAILURE_WINDOW_SECONDS = 5 * 60
 _LOGIN_FAILURE_LIMIT = 5
+_GLOBAL_LOGIN_FAILURE_LIMIT = 30
+_MAX_FAILURE_CLIENTS = 1024
 _LOGIN_FAILURES: Dict[str, Deque[float]] = {}
+_GLOBAL_LOGIN_FAILURES: Deque[float] = deque()
+_CONFIG_WRITE_LOCK = threading.Lock()
+
+
+def _prune_expired_tokens(now: Optional[float] = None) -> None:
+    current = now if now is not None else time.time()
+    expired = [tok for tok, exp in _TOKENS.items() if exp < current]
+    for tok in expired:
+        _TOKENS.pop(tok, None)
+    while len(_TOKENS) >= _MAX_TOKENS:
+        oldest = next(iter(_TOKENS))
+        _TOKENS.pop(oldest, None)
 
 
 def create_admin_session_token() -> str:
+    now = time.time()
+    _prune_expired_tokens(now)
     token = secrets.token_urlsafe(32)
-    _TOKENS[token] = time.time() + _TOKEN_TTL_SECONDS
+    _TOKENS[token] = now + _TOKEN_TTL_SECONDS
     return token
+
+
+def revoke_admin_session_token(token: Optional[str]) -> None:
+    """
+    输入:
+    - `token`: 管理员 Cookie 中的会话令牌
+
+    输出:
+    - 无
+
+    作用:
+    - 登出时立即在服务端吊销会话令牌，防止已截获 Cookie 继续有效
+    """
+
+    if token:
+        _TOKENS.pop(token, None)
 
 
 def _is_token_valid(token: Optional[str]) -> bool:
@@ -64,6 +99,32 @@ def get_admin_cookie_name() -> str:
     return _ADMIN_COOKIE_NAME
 
 
+def _is_trusted_proxy(host: str) -> bool:
+    raw = (get_settings().TRUSTED_PROXY_IPS or "").strip()
+    if not raw or not host:
+        return False
+    try:
+        client_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host in {item.strip() for item in raw.split(",") if item.strip()}
+
+    for entry in raw.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        try:
+            if "/" in token:
+                if client_ip in ipaddress.ip_network(token, strict=False):
+                    return True
+            elif client_ip == ipaddress.ip_address(token):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def is_secure_cookie_request(request: Request) -> bool:
     """
     输入:
@@ -73,11 +134,16 @@ def is_secure_cookie_request(request: Request) -> bool:
     - 当前请求是否应写入 secure Cookie
 
     作用:
-    - 根据直连协议或反向代理转发头判断 HTTPS 部署场景
+    - 根据直连协议或可信反向代理转发头判断 HTTPS 部署场景
     """
 
-    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return request.url.scheme == "https" or forwarded_proto == "https"
+    if request.url.scheme == "https":
+        return True
+    direct_host = request.client.host if request.client and request.client.host else ""
+    if _is_trusted_proxy(direct_host):
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return forwarded_proto == "https"
+    return False
 
 
 def get_admin_client_key(request: Request) -> str:
@@ -86,18 +152,45 @@ def get_admin_client_key(request: Request) -> str:
     - `request`: FastAPI 请求对象
 
     输出:
-    - 用于登录失败限流的客户端标识
+    - 用于登录失败与限流的客户端标识
 
     作用:
-    - 优先使用反向代理传递的客户端 IP，回退到直连地址
+    - 默认使用直连 IP 防止客户端伪造 `X-Forwarded-For` 绕过锁定；仅当请求来自显式配置的可信代理时读取转发头
     """
 
-    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if forwarded_for:
-        return forwarded_for
-    if request.client and request.client.host:
-        return request.client.host
+    direct_host = request.client.host if request.client and request.client.host else ""
+    if direct_host and _is_trusted_proxy(direct_host):
+        forwarded_parts = [
+            part.strip()
+            for part in (request.headers.get("x-forwarded-for") or "").split(",")
+            if part.strip()
+        ]
+        for candidate in reversed(forwarded_parts):
+            if not _is_trusted_proxy(candidate):
+                return candidate
+        if forwarded_parts:
+            return forwarded_parts[0]
+    if direct_host:
+        return direct_host
     return "unknown"
+
+
+def _prune_login_failures(now: float) -> None:
+    while _GLOBAL_LOGIN_FAILURES and now - _GLOBAL_LOGIN_FAILURES[0] > _LOGIN_FAILURE_WINDOW_SECONDS:
+        _GLOBAL_LOGIN_FAILURES.popleft()
+
+    empty_keys = []
+    for key, failures in _LOGIN_FAILURES.items():
+        while failures and now - failures[0] > _LOGIN_FAILURE_WINDOW_SECONDS:
+            failures.popleft()
+        if not failures:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _LOGIN_FAILURES.pop(key, None)
+
+    while len(_LOGIN_FAILURES) >= _MAX_FAILURE_CLIENTS:
+        oldest = next(iter(_LOGIN_FAILURES))
+        _LOGIN_FAILURES.pop(oldest, None)
 
 
 def is_admin_login_locked(client_key: str) -> bool:
@@ -109,15 +202,16 @@ def is_admin_login_locked(client_key: str) -> bool:
     - 是否处于登录失败锁定窗口
 
     作用:
-    - 限制短时间内的管理员登录爆破尝试
+    - 同时按单客户端与全局失败窗口限制短时间内的管理员登录爆破尝试
     """
 
     now = time.time()
+    _prune_login_failures(now)
+    if len(_GLOBAL_LOGIN_FAILURES) >= _GLOBAL_LOGIN_FAILURE_LIMIT:
+        return True
     failures = _LOGIN_FAILURES.get(client_key)
     if not failures:
         return False
-    while failures and now - failures[0] > _LOGIN_FAILURE_WINDOW_SECONDS:
-        failures.popleft()
     return len(failures) >= _LOGIN_FAILURE_LIMIT
 
 
@@ -130,14 +224,14 @@ def record_admin_login_failure(client_key: str) -> None:
     - 无
 
     作用:
-    - 记录一次管理员登录失败，并清理过期失败记录
+    - 记录一次管理员登录失败，并清理过期与超容失败记录
     """
 
     now = time.time()
+    _prune_login_failures(now)
     failures = _LOGIN_FAILURES.setdefault(client_key, deque())
-    while failures and now - failures[0] > _LOGIN_FAILURE_WINDOW_SECONDS:
-        failures.popleft()
     failures.append(now)
+    _GLOBAL_LOGIN_FAILURES.append(now)
 
 
 def clear_admin_login_failures(client_key: str) -> None:
@@ -248,27 +342,28 @@ def save_config_yaml_text(yaml_text: str) -> None:
     if not isinstance(data, dict):
         raise ValueError("config.yaml 顶层必须为映射（key-value）结构")
 
-    config_dir = CONFIG_PATH.parent
-    config_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    backup_path = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".bak")
-    backup_text = CONFIG_PATH.read_text(encoding="utf-8") if CONFIG_PATH.exists() else None
+    with _CONFIG_WRITE_LOCK:
+        config_dir = CONFIG_PATH.parent
+        config_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        backup_path = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".bak")
+        backup_text = CONFIG_PATH.read_text(encoding="utf-8") if CONFIG_PATH.exists() else None
 
-    try:
-        if backup_text is not None:
-            shutil.copy2(CONFIG_PATH, backup_path)
-        _replace_or_write_text(CONFIG_PATH, tmp_path, normalized_text)
-    except Exception:
         try:
-            tmp_path.unlink(missing_ok=True)
+            if backup_text is not None:
+                shutil.copy2(CONFIG_PATH, backup_path)
+            _replace_or_write_text(CONFIG_PATH, tmp_path, normalized_text)
         except Exception:
-            pass
-        if backup_text is not None:
             try:
-                _write_text_synced(CONFIG_PATH, backup_text)
+                tmp_path.unlink(missing_ok=True)
             except Exception:
                 pass
-        raise
+            if backup_text is not None:
+                try:
+                    _write_text_synced(CONFIG_PATH, backup_text)
+                except Exception:
+                    pass
+            raise
 
 
 def schedule_restart(delay_seconds: float = 1.0) -> None:
@@ -335,7 +430,7 @@ def schedule_restart(delay_seconds: float = 1.0) -> None:
 
         return descendants
 
-    def _terminate_descendants(root_pid: int) -> None:
+    async def _terminate_descendants(root_pid: int) -> None:
         pids = _collect_descendant_pids(root_pid)
         if not pids:
             return
@@ -347,7 +442,7 @@ def schedule_restart(delay_seconds: float = 1.0) -> None:
         while time.time() < deadline:
             if not any(_pid_alive(pid) for pid in pids):
                 return
-            time.sleep(0.1)
+            await asyncio.sleep(0.1)
 
         for pid in reversed(pids):
             if _pid_alive(pid):
@@ -355,7 +450,7 @@ def schedule_restart(delay_seconds: float = 1.0) -> None:
 
     async def _shutdown() -> None:
         await asyncio.sleep(delay_seconds)
-        _terminate_descendants(os.getpid())
+        await _terminate_descendants(os.getpid())
         try:
             if _in_docker():
                 os._exit(0)

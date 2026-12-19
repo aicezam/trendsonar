@@ -6,6 +6,7 @@
 (function () {
     "use strict";
 
+    const UI = window.TrendSonarUI;
     const SigmaCtor = window.Sigma && (window.Sigma.Sigma || window.Sigma.default || window.Sigma);
     const GraphCtor = window.graphology && (window.graphology.Graph || window.graphology.default || window.graphology);
     const Lib = window.graphologyLibrary || {};
@@ -21,12 +22,16 @@
         fa2: null,
         fa2Timer: 0,
         pinRaf: 0,
+        tweenRaf: 0,
         autoExpandTimer: 0,
+        overviewAbort: null,
+        overviewSeq: 0,
+        nodeAbort: null,
+        nodeSeq: 0,
         range: DEFAULT_GRAPH_TIME_RANGE,
         sortBy: DEFAULT_GRAPH_SORT_BY,
         selectedTerm: "",
         loading: false,
-        detailLoading: false,
         expanded: new Set(),
         expandQueue: new Set(),
         newsPager: {
@@ -167,228 +172,35 @@
         return params;
     }
 
-    async function fetchJson(url) {
-        const resp = await fetch(url, { cache: "no-store" });
+    async function fetchJson(url, signal) {
+        const resp = await fetch(url, { cache: "no-store", signal });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         return await resp.json();
     }
 
-    function sentimentClass(label) {
-        const v = String(label || "").trim();
-        if (v === "正面") return "sent-pos";
-        if (v === "负面") return "sent-neg";
-        return "sent-neu";
-    }
-
-    function safeExternalUrl(url) {
-        const raw = typeof url === "string" ? url.trim() : "";
-        if (!raw || raw === "#" || raw.startsWith("#")) return "";
-        const candidate = raw.startsWith("www.") ? `https://${raw}` : raw;
-        try {
-            const parsed = new URL(candidate, window.location.origin);
-            return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
-        } catch (e) {
-            return "";
+    const newsModal = window.TrendSonarNewsModal.create({
+        modalId: "newsDetailModal",
+        closeBtnId: "detailCloseBtn",
+        titleId: "detailTitle",
+        bodyId: "detailBody",
+        onOpenTerm: (term) => {
+            newsModal.close();
+            if (state.graph && state.graph.hasNode(term)) selectNode(term);
+            else expandNode(term).then(() => selectNode(term));
         }
-    }
+    });
 
-    function renderDetailSourceLink(source, url) {
-        const label = escapeHtml(source || "未知来源");
-        return url
-            ? `<a class="detail-source-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`
-            : `<span>${label}</span>`;
-    }
+    window.openNewsDetail = (id, options) => newsModal.open(id, options);
 
-    function renderDetailTitleLink(title, url) {
-        const label = escapeHtml(title || "新闻详情");
-        return url
-            ? `<a class="news-detail-title-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`
-            : label;
-    }
-
-    function renderDetailTags(items, emptyText) {
-        const values = (items || []).filter(x => typeof x === "string" && x.trim()).slice(0, 16);
-        if (!values.length) return `<div class="detail-empty">${emptyText}</div>`;
-        return values.map(x => `<button type="button" class="detail-chip detail-chip-btn" data-term="${escapeHtml(x)}">${escapeHtml(x)}</button>`).join("");
-    }
-
-    function renderRelatedSources(items) {
-        if (!items || !items.length) return `<div class="detail-empty">暂无关联报道</div>`;
-        return items.map((item, idx) => `
-            <div class="detail-source-row">
-                <div class="detail-source-index">${idx + 1}</div>
-                <div class="detail-source-main">
-                    <div class="detail-source-name">${escapeHtml(item.name || "未知来源")}</div>
-                    <a href="${escapeHtml(item.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title || item.url || "查看原文")}</a>
-                </div>
-            </div>
-        `).join("");
-    }
-
-    function renderRelatedTopics(items) {
-        if (!items || !items.length) return `<div class="detail-empty">暂未关联专题</div>`;
-        return items.map(item => `
-            <a class="detail-topic-link" href="/topics/${Number(item.id || 0)}">
-                <div class="detail-topic-name">${escapeHtml(item.name || "未命名专题")}</div>
-                <div class="detail-topic-meta">热度 ${Number(item.heat_score || 0).toFixed(1)} · ${item.updated_time ? new Date(item.updated_time).toLocaleString("zh-CN") : "-"}</div>
-                ${item.matched_timeline && item.matched_timeline.content ? `<div class="detail-topic-snippet">${escapeHtml(item.matched_timeline.content)}</div>` : ""}
-            </a>
-        `).join("");
-    }
-
-    function renderDetailNewsList(items, emptyText) {
-        if (!items || !items.length) return `<div class="detail-empty">${emptyText}</div>`;
-        return items.map(item => {
-            const time = item.time ? new Date(item.time).toLocaleString("zh-CN") : "-";
-            const itemId = Number(item.id || 0);
-            const titleHtml = itemId > 0
-                ? `<button class="detail-inline-link" type="button" data-action="open-news-detail" data-news-id="${itemId}" data-replace="true">${escapeHtml(item.title || "(无标题)")}</button>`
-                : `<a href="${escapeHtml(item.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title || "(无标题)")}</a>`;
-            return `
-                <div class="detail-list-item">
-                    ${titleHtml}
-                    <div class="detail-item-meta">
-                        <span>${escapeHtml(item.source || "未知来源")}</span>
-                        <span>${time}</span>
-                        <span>热度 ${Number(item.heat || 0).toFixed(1)}</span>
-                    </div>
-                </div>
-            `;
-        }).join("");
-    }
-
-    function closeNewsDetail() {
-        if (!els.detailModal) return;
-        els.detailModal.classList.remove("show");
-        els.detailModal.setAttribute("aria-hidden", "true");
-        document.body.classList.remove("modal-open");
-    }
-
-    function renderNewsDetail(data) {
-        const news = data.news || {};
-        const status = data.content_status || {};
-        const time = news.time ? new Date(news.time).toLocaleString("zh-CN") : "-";
-        const newsUrl = safeExternalUrl(news.url);
-        const sourceHtml = renderDetailSourceLink(news.source, newsUrl);
-        const summary = news.summary
-            ? (window.marked ? window.marked.parse(news.summary) : escapeHtml(news.summary))
-            : `<div class="detail-empty">暂无摘要，可在新闻卡片中生成摘要。</div>`;
-        const topicSection = data.topics && data.topics.length ? `
-            <div class="detail-section">
-                <div class="detail-section-title">相关专题</div>
-                <div class="detail-topic-list">${renderRelatedTopics(data.topics)}</div>
-            </div>
-        ` : "";
-        const sourceSection = data.related_sources && data.related_sources.length ? `
-            <div class="detail-section">
-                <div class="detail-section-title">关联报道来源</div>
-                <div class="detail-source-list">${renderRelatedSources(data.related_sources)}</div>
-            </div>
-        ` : "";
-
-        els.detailTitle.innerHTML = renderDetailTitleLink(news.title, newsUrl);
-        els.detailBody.innerHTML = `
-            <div class="detail-meta-line">
-                ${sourceHtml}
-                <span>${time}</span>
-                <span class="meta-heat-val">热度 ${Number(news.heat || 0).toFixed(1)}</span>
-                <span class="meta-sent-val ${sentimentClass(news.sentiment_label)}">${escapeHtml(news.sentiment_label || "未分析")}${news.sentiment_score !== undefined ? "：" + news.sentiment_score : ""}</span>
-            </div>
-            <div class="detail-status-grid">
-                <div><strong>${status.has_summary ? "已有摘要" : "暂无摘要"}</strong><span>新闻摘要</span></div>
-                <div><strong>${status.related_source_count || 0}</strong><span>关联报道</span></div>
-            </div>
-            <div class="detail-section">
-                <div class="detail-section-title">
-                    <span>新闻摘要</span>
-                    <button class="btn-link" data-action="generate-summary" data-news-id="${Number(news.id || 0)}">重新生成</button>
-                </div>
-                <div class="detail-summary markdown-body" id="summary-${Number(news.id || 0)}">${summary}</div>
-            </div>
-            <div class="detail-two-col">
-                <div class="detail-section">
-                    <div class="detail-section-title">关键词</div>
-                    <div class="detail-chip-row">${renderDetailTags(news.keywords, "暂无关键词")}</div>
-                </div>
-                <div class="detail-section">
-                    <div class="detail-section-title">实体</div>
-                    <div class="detail-chip-row">${renderDetailTags(news.entities, "暂无实体")}</div>
-                </div>
-            </div>
-            ${topicSection}
-            <div class="detail-section" id="similarNewsSection">
-                <div class="detail-section-title">可能相似的报道</div>
-                <div id="similarNewsList" class="detail-list">
-                    <div class="detail-empty">查询中……</div>
-                </div>
-            </div>
-            ${sourceSection}
-        `;
-        els.detailBody.querySelectorAll("[data-term]").forEach(el => {
-            el.addEventListener("click", () => {
-                const term = el.dataset.term || el.textContent;
-                closeNewsDetail();
-                if (state.graph && state.graph.hasNode(term)) selectNode(term);
-                else expandNode(term).then(() => selectNode(term));
-            });
-        });
-        els.detailBody.querySelectorAll('[data-action="open-news-detail"]').forEach((el) => {
-            el.addEventListener("click", () => openNewsDetail(Number(el.dataset.newsId || 0), { replace: el.dataset.replace === "true" }));
-        });
-        els.detailBody.querySelectorAll('[data-action="generate-summary"]').forEach((el) => {
-            el.addEventListener("click", () => genSummary(Number(el.dataset.newsId || 0)));
-        });
-    }
-
-    async function loadSimilarNews(id) {
-        const listEl = document.getElementById("similarNewsList");
-        if (!listEl) return;
+    function syncGraphUrl() {
         try {
-            const data = await fetchJson(`/api/news/${id}/similar`);
-            listEl.innerHTML = renderDetailNewsList(data.data || [], "暂无相似报道");
-        } catch (e) {
-            listEl.innerHTML = `<div class="detail-empty">相似报道加载失败：${escapeHtml(e.message)}</div>`;
-        }
+            const params = new URLSearchParams();
+            if (state.range && state.range !== DEFAULT_GRAPH_TIME_RANGE) params.set("range", state.range);
+            if (state.selectedTerm) params.set("term", state.selectedTerm);
+            const qs = params.toString();
+            window.history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : ""));
+        } catch (e) {}
     }
-
-    window.openNewsDetail = async function (id, options) {
-        const newsId = Number(id || 0);
-        if (!newsId || state.detailLoading || !els.detailModal) return;
-        if (options && options.replace) closeNewsDetail();
-        state.detailLoading = true;
-        els.detailTitle.textContent = "新闻详情";
-        els.detailBody.innerHTML = `<div class="detail-loading">加载中...</div>`;
-        els.detailModal.classList.add("show");
-        els.detailModal.setAttribute("aria-hidden", "false");
-        document.body.classList.add("modal-open");
-        try {
-            const data = await fetchJson(`/api/news/${newsId}`);
-            renderNewsDetail(data);
-            loadSimilarNews(newsId);
-        } catch (e) {
-            els.detailBody.innerHTML = `<div class="detail-empty">加载失败：${escapeHtml(e.message)}</div>`;
-        } finally {
-            state.detailLoading = false;
-        }
-    };
-
-    window.genSummary = async function (id) {
-        const newsId = Number(id || 0);
-        const box = document.getElementById(`summary-${newsId}`);
-        if (!newsId || !box) return;
-        const original = box.innerHTML;
-        box.innerHTML = `<span class="summary-loading">正在生成摘要...</span>`;
-        try {
-            const resp = await fetch(`/api/generate_summary/${newsId}`, { method: "POST", cache: "no-store" });
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const data = await resp.json();
-            if (!data.summary) throw new Error("摘要为空");
-            box.innerHTML = window.marked ? window.marked.parse(data.summary) : escapeHtml(data.summary);
-        } catch (e) {
-            box.innerHTML = original;
-            window.alert(`生成失败：${e.message}`);
-        }
-    };
 
     async function loadFilters() {
         const targets = [
@@ -507,6 +319,7 @@
         state.fa2Timer = 0;
         if (state.fa2 && state.fa2.isRunning && state.fa2.isRunning()) state.fa2.stop();
         stopPin();
+        stopTween();
     }
 
     // —— 展开时的钉住式布局 ——
@@ -563,8 +376,16 @@
         }
     }
 
+    function stopTween() {
+        if (state.tweenRaf) {
+            window.cancelAnimationFrame(state.tweenRaf);
+            state.tweenRaf = 0;
+        }
+    }
+
     // 节点入场补间：新节点从极小尺寸平滑放大到目标尺寸，避免“突然出现”。
     function tweenAppear(nodeIds, duration) {
+        stopTween();
         const graph = state.graph;
         const renderer = state.renderer;
         if (!graph || !renderer || !nodeIds.length) return;
@@ -587,9 +408,13 @@
                 graph.setNodeAttribute(id, "size", min + (target - min) * ease);
             });
             renderer.refresh({ skipIndexation: true });
-            if (t < 1) window.requestAnimationFrame(step);
+            if (t < 1) {
+                state.tweenRaf = window.requestAnimationFrame(step);
+            } else {
+                state.tweenRaf = 0;
+            }
         }
-        window.requestAnimationFrame(step);
+        state.tweenRaf = window.requestAnimationFrame(step);
     }
 
     function mergeGraphData(payload, options) {
@@ -822,8 +647,14 @@
 
     async function loadOverview() {
         if (!state.graph && !initGraph()) return;
+        if (state.overviewAbort) state.overviewAbort.abort();
+        const controller = new AbortController();
+        state.overviewAbort = controller;
+        const seq = ++state.overviewSeq;
+
         state.loading = true;
         state.selectedTerm = "";
+        syncGraphUrl();
         state.expanded.clear();
         state.expandQueue.clear();
         state.highlightNodes = null;
@@ -839,17 +670,23 @@
             const params = currentFilters();
             params.set("limit", "120");
             params.set("edge_limit", "320");
-            const data = await fetchJson(`/api/graph/overview?${params.toString()}`);
+            const data = await fetchJson(`/api/graph/overview?${params.toString()}`, controller.signal);
+            if (seq !== state.overviewSeq) return;
             mergeGraphData(data, { layer: "base" });
             const summary = data.summary || {};
             setStatus(`已加载 ${summary.node_count || state.graph.order} 个节点、${summary.edge_count || state.graph.size} 条关系`, false);
             if (state.renderer) state.renderer.getCamera().animatedReset({ duration: 260 });
         } catch (e) {
+            if (e && e.name === "AbortError") return;
+            if (seq !== state.overviewSeq) return;
             setStatus(`加载失败：${e.message}`, false);
             els.empty.classList.remove("is-hidden");
         } finally {
-            state.loading = false;
-            flushExpandQueue();
+            if (seq === state.overviewSeq) {
+                state.loading = false;
+                state.overviewAbort = null;
+                flushExpandQueue();
+            }
         }
     }
 
@@ -947,7 +784,13 @@
     async function selectNode(term) {
         const cleanTerm = String(term || "").trim();
         if (!cleanTerm || !state.graph || !state.graph.hasNode(cleanTerm)) return;
+        if (state.nodeAbort) state.nodeAbort.abort();
+        const controller = new AbortController();
+        state.nodeAbort = controller;
+        const seq = ++state.nodeSeq;
+
         state.selectedTerm = cleanTerm;
+        syncGraphUrl();
         computeHighlight(cleanTerm);
         state.renderer.refresh();
         window.requestAnimationFrame(() => centerNode(cleanTerm));
@@ -961,10 +804,15 @@
         els.newsList.innerHTML = "";
         try {
             const params = currentFilters();
-            const data = await fetchJson(`/api/graph/node/${encodeURIComponent(cleanTerm)}?${params.toString()}`);
+            const data = await fetchJson(`/api/graph/node/${encodeURIComponent(cleanTerm)}?${params.toString()}`, controller.signal);
+            if (seq !== state.nodeSeq) return;
             renderNodeDetail(data);
         } catch (e) {
+            if (e && e.name === "AbortError") return;
+            if (seq !== state.nodeSeq) return;
             els.nodeMetrics.innerHTML = `<div class="graph-detail-error">加载失败：${escapeHtml(e.message)}</div>`;
+        } finally {
+            if (seq === state.nodeSeq) state.nodeAbort = null;
         }
     }
 
@@ -1046,14 +894,6 @@
         }).join("");
     }
 
-    function bindGraphNewsClicks() {
-        els.newsList.querySelectorAll("button[data-news-id]").forEach(btn => {
-            btn.addEventListener("click", () => {
-                window.openNewsDetail(Number(btn.dataset.newsId || 0));
-            });
-        });
-    }
-
     function renderNewsPage(items, append) {
         const html = renderNewsItems(items);
         if (append) {
@@ -1063,7 +903,6 @@
         } else {
             els.newsList.innerHTML = html || `<div class="graph-muted">暂无相关新闻</div>`;
         }
-        bindGraphNewsClicks();
         renderNewsPagerState();
     }
 
@@ -1161,34 +1000,50 @@
         });
         els.closeDetailBtn.addEventListener("click", () => {
             state.selectedTerm = "";
+            syncGraphUrl();
             clearHighlight();
             resetNewsPager("");
             els.sideContent.classList.add("is-hidden");
             els.sideEmpty.classList.remove("is-hidden");
         });
-        if (els.detailCloseBtn) {
-            els.detailCloseBtn.addEventListener("click", closeNewsDetail);
-        }
-        if (els.detailModal) {
-            els.detailModal.addEventListener("click", event => {
-                if (event.target === els.detailModal) closeNewsDetail();
-            });
-        }
+        // 单一事件委托处理图谱侧栏新闻点击，避免分页重复绑定监听器。
+        els.newsList.addEventListener("click", event => {
+            const btn = event.target.closest("button[data-news-id]");
+            if (!btn) return;
+            newsModal.open(Number(btn.dataset.newsId || 0));
+        });
         document.addEventListener("keydown", event => {
-            if (event.key === "Escape" && els.detailModal && els.detailModal.classList.contains("show")) {
-                closeNewsDetail();
+            if (event.key === "Escape" && newsModal.isOpen()) {
+                newsModal.close();
             }
         });
-        window.addEventListener("beforeunload", () => {
-            if (state.fa2) state.fa2.kill();
-        });
+        const cleanupGraph = () => {
+            stopLayout();
+            window.clearTimeout(state.autoExpandTimer);
+            if (state.overviewAbort) state.overviewAbort.abort();
+            if (state.nodeAbort) state.nodeAbort.abort();
+            resetNewsPager("");
+            if (state.fa2) { state.fa2.kill(); state.fa2 = null; }
+        };
+        window.addEventListener("beforeunload", cleanupGraph);
+        window.addEventListener("pagehide", cleanupGraph);
     }
 
     async function boot() {
+        const initParams = new URLSearchParams(window.location.search);
+        const initRange = (initParams.get("range") || "").trim();
+        const initTerm = (initParams.get("term") || "").trim();
+        if (["24h", "7d", "30d", "year", "all"].includes(initRange)) {
+            state.range = initRange;
+        }
         bindUi();
         if (!initGraph()) return;
         await loadFilters();
         await loadOverview();
+        if (initTerm) {
+            if (state.graph && state.graph.hasNode(initTerm)) selectNode(initTerm);
+            else expandNode(initTerm).then(() => selectNode(initTerm));
+        }
     }
 
     if (document.readyState === "loading") {

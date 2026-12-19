@@ -5,6 +5,7 @@
 - `cluster_service`: 全局服务单例
 """
 
+import asyncio
 import json
 import gc
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -67,11 +70,12 @@ class ClusteringService:
         - 计算两条新闻的语义相似度，用于候选聚类判断
         """
 
-        if not vec1 or not vec2:
+        if not vec1 or not vec2 or len(vec1) != len(vec2):
             return 0.0
-        v1, v2 = np.array(vec1), np.array(vec2)
-        norm1, norm2 = np.linalg.norm(v1), np.linalg.norm(v2)
-        if norm1 == 0 or norm2 == 0:
+        v1 = np.asarray(vec1, dtype=np.float32)
+        v2 = np.asarray(vec2, dtype=np.float32)
+        norm1, norm2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if norm1 == 0.0 or norm2 == 0.0:
             return 0.0
         return float(np.dot(v1, v2) / (norm1 * norm2))
 
@@ -195,6 +199,8 @@ class ClusteringService:
                     sim = self.calculate_cosine_similarity(pool[i]["vec"], pool[j]["vec"])
                     if sim >= settings.CLUSTERING_THRESHOLD:
                         candidates[j].append((i, sim))
+            for cand_list in candidates.values():
+                cand_list.sort(key=lambda pair: pair[1], reverse=True)
             return candidates, skipped_count
 
         norms = np.linalg.norm(vectors, axis=1)
@@ -214,6 +220,9 @@ class ClusteringService:
                 if (i, j) in failed_index_pairs:
                     continue
                 candidates[j].append((i, float(sims[offset])))
+
+        for cand_list in candidates.values():
+            cand_list.sort(key=lambda pair: pair[1], reverse=True)
 
         return candidates, skipped_count
 
@@ -257,15 +266,20 @@ class ClusteringService:
                         item.embedding = emb
                 await db.commit()
 
-            # 加载历史核验记录 (改为加载最近的 5000 条记录)
-            history_result = await db.execute(
-                select(ClusteringHistory.news_id_a, ClusteringHistory.news_id_b)
-                .order_by(ClusteringHistory.id.desc())
-                .limit(5000)
-            )
-            failed_pairs = set((row.news_id_a, row.news_id_b) for row in history_result)
+            # 精准查询当前窗口内新闻对的历史拒绝记录，避免仅查最近 5000 条导致漏拦截
+            pool_ids = [int(item.id) for item in items if item.embedding]
+            failed_pairs: Set[Tuple[int, int]] = set()
+            if pool_ids:
+                for start in range(0, len(pool_ids), 500):
+                    chunk = pool_ids[start : start + 500]
+                    history_result = await db.execute(
+                        select(ClusteringHistory.news_id_a, ClusteringHistory.news_id_b)
+                        .where(ClusteringHistory.news_id_a.in_(chunk))
+                    )
+                    for row in history_result:
+                        failed_pairs.add((int(row.news_id_a), int(row.news_id_b)))
             if failed_pairs:
-                logger.info(f"   📜 已加载 {len(failed_pairs)} 条最近的历史核验记录")
+                logger.info(f"   📜 已加载 {len(failed_pairs)} 条窗口内历史核验记录")
 
             pool = []
             for item in items:
@@ -278,7 +292,7 @@ class ClusteringService:
             total_items = len(pool)
             logger.info(f"   🔍 开始预扫描 {total_items} 条数据...")
 
-            candidates, skipped_count = self._build_similarity_candidates(pool, failed_pairs)
+            candidates, skipped_count = await asyncio.to_thread(self._build_similarity_candidates, pool, failed_pairs)
 
             total_candidates = sum(len(v) for v in candidates.values())
             processed_candidates = 0
@@ -286,8 +300,11 @@ class ClusteringService:
 
             # ------------------------------------------------
 
+            is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+            history_insert_fn = sqlite_insert if is_sqlite else pg_insert
+            max_loops = max(50, total_candidates + 20)
             loop_count = 0
-            while True:
+            while loop_count < max_loops:
                 loop_count += 1
                 if loop_count % 10 == 0:
                     logger.debug(f"      [聚类循环] 第 {loop_count} 轮扫描...")
@@ -304,11 +321,18 @@ class ClusteringService:
                         continue
 
                     leader_idx, sim = candidates[j][0]
-                    
-                    # 尝试找到最终的 Leader
+                    orig_leader_idx = leader_idx
+
+                    # 尝试找到最终的 Leader；若发生重定向则重算与最终 Leader 的真实相似度防漂移
                     real_l_idx = self._get_active_leader_idx(pool, leader_idx)
                     if real_l_idx is not None and real_l_idx != j:
                         leader_idx = real_l_idx
+                        if real_l_idx != orig_leader_idx:
+                            sim = self.calculate_cosine_similarity(pool[real_l_idx]["vec"], follower["vec"])
+                            if sim < settings.CLUSTERING_THRESHOLD:
+                                candidates[j].pop(0)
+                                processed_in_this_round = True
+                                continue
                     else:
                         candidates[j].pop(0)
                         processed_in_this_round = True
@@ -325,10 +349,10 @@ class ClusteringService:
                         processed_candidates += len(candidates[j])
                         logger.debug(f"      🔗 高相似度自动合并: [{leader['obj'].title}] <== [{follower['obj'].title}] (Sim: {sim:.4f})")
                         await self._merge_news(db, leader, follower)
-                        
+
                         pool[j]["merged_to"] = leader_idx
                         merged_indices_in_this_round.append(j)
-                        
+
                         candidates[j] = []
                         processed_in_this_round = True
                     else:
@@ -340,7 +364,6 @@ class ClusteringService:
                                 "candidate_idx": j,
                             }
                         )
-                        # 使用配置的 batch size
                         if len(batch_requests) >= settings.ANALYSIS_BATCH_SIZE:
                             break
 
@@ -352,14 +375,12 @@ class ClusteringService:
                     current_progress_start = processed_candidates + 1
                     current_progress_end = min(processed_candidates + req_count, total_candidates)
                     logger.info(f"   🤖 批量核验 {req_count} 对 (进度: {current_progress_start}-{current_progress_end}/{total_candidates})...")
-                    
-                    # 批量调用 AI 接口
+
                     verify_results = await self.ai.verify_cluster_batch(batch_requests)
-                    
+                    # 长度不足时补 False 并推进候选队列，彻底杜绝无限循环
                     if len(verify_results) != len(batch_requests):
-                        logger.error(f"      ❌ AI 返回结果数量不匹配! 请求: {len(batch_requests)}, 返回: {len(verify_results)}")
-                    else:
-                        logger.debug(f"      🤖 AI 返回 {len(verify_results)} 条核验结果")
+                        logger.error(f"      ❌ AI 返回结果数量不匹配! 请求: {len(batch_requests)}, 返回: {len(verify_results)}，缺项按 False 处理")
+                        verify_results = list(verify_results)[:len(batch_requests)] + [False] * max(0, len(batch_requests) - len(verify_results))
 
                     for idx, (req, is_match) in enumerate(zip(batch_requests, verify_results), 1):
                         l_idx = req["leader_idx"]
@@ -372,38 +393,40 @@ class ClusteringService:
                                 f"      {progress_prefix} 🔗 AI确认: [{pool[l_idx]['obj'].title}] <== [{pool[f_idx]['obj'].title}]"
                             )
                             await self._merge_news(db, pool[l_idx], pool[f_idx])
-                            
+
                             pool[f_idx]["merged_to"] = l_idx
                             merged_indices_in_this_round.append(f_idx)
-                            
+
                             candidates[f_idx] = []
+                            processed_in_this_round = True
                         else:
                             processed_candidates += 1
                             logger.debug(
                                 f"      {progress_prefix} 🛡️ AI拦截: [{pool[l_idx]['obj'].title}] vs [{pool[f_idx]['obj'].title}]"
                             )
-                            
-                            # 记录到历史表，防止下次重复核验
+
                             l_id = pool[l_idx]["id"]
                             f_id = pool[f_idx]["id"]
                             if l_id > f_id:
                                 l_id, f_id = f_id, l_id
-                            
+
                             if (l_id, f_id) not in failed_pairs:
-                                # 确保使用 session 中的对象添加
                                 try:
-                                    history_record = ClusteringHistory(news_id_a=l_id, news_id_b=f_id)
-                                    db.add(history_record)
-                                    # 立即 flush 确保写入 session，并检测潜在约束冲突
-                                    await db.flush()
+                                    async with db.begin_nested():
+                                        h_stmt = (
+                                            history_insert_fn(ClusteringHistory)
+                                            .values(news_id_a=l_id, news_id_b=f_id)
+                                            .on_conflict_do_nothing()
+                                        )
+                                        await db.execute(h_stmt)
                                     failed_pairs.add((l_id, f_id))
                                 except Exception as e:
                                     logger.error(f"      ❌ 历史记录写入失败 ({l_id}, {f_id}): {e}")
 
                             if candidates[f_idx]:
                                 candidates[f_idx].pop(0)
+                            processed_in_this_round = True
 
-                # 每一批次后立即提交，防止任务中断导致进度丢失
                 try:
                     await db.commit()
                     if batch_requests or merged_indices_in_this_round:
@@ -411,13 +434,9 @@ class ClusteringService:
                 except Exception as e:
                     logger.error(f"      ❌ 批次提交失败: {e}")
                     await db.rollback()
-                    # 回滚内存状态
                     for idx in merged_indices_in_this_round:
                         pool[idx]["merged"] = False
-                        if "merged_to" in pool[idx]:
-                            del pool[idx]["merged_to"]
-
-                processed_in_this_round = True
+                        pool[idx].pop("merged_to", None)
 
                 if not processed_in_this_round:
                     break

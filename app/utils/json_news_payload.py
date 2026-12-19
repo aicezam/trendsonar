@@ -5,7 +5,7 @@ from __future__ import annotations
 import email.utils
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Mapping, Optional, TypedDict
 
 NEWS_CONTAINER_KEYS = ("data", "items", "stories", "news", "list", "results", "articles", "records")
@@ -152,47 +152,74 @@ def extract_json_news_items(payload: Any, *, max_depth: int = 5) -> List[Dict[st
     return collect(payload, 0)
 
 
+def _clamp_publish_datetime(dt: datetime) -> datetime:
+    """将带时区时间转本地 naive datetime，并钳制明显超前的未来时间，避免污染时间线。"""
+    local_dt = dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+    now = datetime.now()
+    if local_dt > now + timedelta(minutes=10):
+        return now
+    return local_dt
+
+
 def parse_json_datetime(value: Any) -> Optional[datetime]:
     """
     输入:
-    - `value`: JSON 中的发布时间字段，可能是 ISO 字符串、常见时间字符串或时间戳
+    - `value`: JSON 中的发布时间字段，可能是 ISO 字符串、常见时间字符串、YYYYMMDD 或时间戳
 
     输出:
-    - 解析后的 `datetime`；无法解析时返回 `None`
+    - 统一转为本地 naive `datetime`；无法解析时返回 `None`
 
     作用:
-    - 统一兼容不同 JSON 新闻 API 的发布时间格式。
+    - 兼容不同 JSON 新闻 API 的发布时间格式，修复 UTC 8 小时偏移、布尔误判及 8 位日期误判 1970 年问题。
     """
 
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         timestamp = float(value)
-        if timestamp > 10_000_000_000:
-            timestamp = timestamp / 1000
+        if timestamp <= 0:
+            return None
+        # 兼容纳秒 / 微秒 / 毫秒级时间戳
+        if timestamp > 1e17:
+            timestamp /= 1e9
+        elif timestamp > 1e14:
+            timestamp /= 1e6
+        elif timestamp > 1e11:
+            timestamp /= 1e3
         try:
-            return datetime.fromtimestamp(timestamp)
-        except (OSError, ValueError):
+            return _clamp_publish_datetime(datetime.fromtimestamp(timestamp))
+        except (OSError, OverflowError, ValueError):
             return None
 
     text = _stringify_value(value)
     if not text:
         return None
     if text.isdigit():
+        # 区分 8 位 YYYYMMDD 与 14 位 YYYYMMDDHHMMSS，避免误当作 1970 年 Unix 秒时间戳
+        if len(text) == 8 and text.startswith(("19", "20")):
+            try:
+                return _clamp_publish_datetime(datetime.strptime(text, "%Y%m%d"))
+            except ValueError:
+                pass
+        if len(text) == 14 and text.startswith(("19", "20")):
+            try:
+                return _clamp_publish_datetime(datetime.strptime(text, "%Y%m%d%H%M%S"))
+            except ValueError:
+                pass
         return parse_json_datetime(float(text))
 
     normalized = text.replace("Z", "+00:00")
     try:
         parsed = datetime.fromisoformat(normalized)
-        return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+        return _clamp_publish_datetime(parsed)
     except ValueError:
         pass
 
     parsed_tuple = email.utils.parsedate_tz(text)
     if parsed_tuple:
         try:
-            return datetime.fromtimestamp(email.utils.mktime_tz(parsed_tuple))
-        except (OSError, ValueError):
+            return _clamp_publish_datetime(datetime.fromtimestamp(email.utils.mktime_tz(parsed_tuple)))
+        except (OSError, OverflowError, ValueError):
             return None
     return None
 
@@ -261,8 +288,15 @@ def ensure_unique_json_item_links(items: List[NormalizedJsonNewsItem]) -> List[N
     - URL 在列表内唯一的新闻条目列表
 
     作用:
-    - 处理部分热榜 API 多条新闻共用首页 URL 的情况，避免数据库 URL 唯一约束导致同源热榜只入库一条。
+    - 处理部分热榜 API 多条新闻共用首页 URL 的情况：对重复链接统一附加 `#ts-news=<标题哈希>`
+      fragment（不污染 HTTP Query String，且首条与后续条目保持稳定指纹避免跨轮冲突丢新闻）。
     """
+
+    link_counts: Dict[str, int] = {}
+    for item in items:
+        raw_link = item.get("link", "").strip()
+        if raw_link:
+            link_counts[raw_link] = link_counts.get(raw_link, 0) + 1
 
     seen: set[str] = set()
     unique_items: List[NormalizedJsonNewsItem] = []
@@ -271,19 +305,18 @@ def ensure_unique_json_item_links(items: List[NormalizedJsonNewsItem]) -> List[N
         if not link:
             continue
         original_link = item.get("original_link") or link
-        if link in seen:
-            fingerprint_raw = "|".join(
-                [
-                    item.get("title", ""),
-                    item.get("summary", ""),
-                    str(item.get("publish_date", "")),
-                ]
-            )
-            fingerprint = hashlib.sha1(fingerprint_raw.encode("utf-8")).hexdigest()[:12]
-            separator = "&" if "?" in link else "#"
-            link = f"{link}{separator}ts-news={fingerprint}"
-            item["link"] = link
+        if link_counts.get(link, 0) > 1 or link in seen:
+            title_key = " ".join(str(item.get("title", "")).split())
+            fingerprint = hashlib.sha1(title_key.encode("utf-8")).hexdigest()[:12]
+            base_link = link.split("#", 1)[0]
+            candidate = f"{base_link}#ts-news={fingerprint}"
+            if candidate in seen:
+                # 极少数同标题重复项再附加内容区分
+                extra_fp = hashlib.sha1(f"{title_key}|{item.get('summary', '')}".encode("utf-8")).hexdigest()[:6]
+                candidate = f"{base_link}#ts-news={fingerprint}-{extra_fp}"
+            item["link"] = candidate
             item["original_link"] = original_link
+            link = candidate
         seen.add(link)
         unique_items.append(item)
     return unique_items

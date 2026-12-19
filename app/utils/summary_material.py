@@ -15,6 +15,12 @@ from app.utils.tools import clean_html_tags
 settings = get_settings()
 
 
+_PLACEHOLDER_SUMMARIES = {
+    "暂无摘要", "暂无内容", "暂无简介", "点击查看", "查看详情", "点击查看详情",
+    "阅读原文", "点击阅读原文", "无摘要", "none", "null", "n/a",
+}
+
+
 def get_existing_summary_material(summary: Optional[str], min_length: int = 4) -> Optional[str]:
     """
     输入:
@@ -22,14 +28,13 @@ def get_existing_summary_material(summary: Optional[str], min_length: int = 4) -
     - `min_length`: 视为有效摘要的最小长度
 
     输出:
-    - 清洗后的可用摘要文本；不可用时返回 `None`
-
-    作用:
-    - 统一判断已有摘要是否足以直接用于 AI 分析或作为正文抓取失败前的优先素材
+    - 清洗后的可用摘要文本；占位符或过短时返回 `None`
     """
 
     cleaned_summary = clean_html_tags(summary or "").strip()
     if len(cleaned_summary) < min_length:
+        return None
+    if cleaned_summary.lower() in _PLACEHOLDER_SUMMARIES:
         return None
     return cleaned_summary
 
@@ -61,7 +66,13 @@ def build_summary_generation_input(
     summary_limit = max(0, int(getattr(settings, "SUMMARY_ORIGIN_MAX_LENGTH", 300) or 0))
 
     if content_limit > 0 and len(cleaned_content) > content_limit:
-        cleaned_content = cleaned_content[:content_limit]
+        # 首段 70% + 尾段 30% 保留背景与事件结论，减少硬截断丢失结果
+        head_len = int(content_limit * 0.7)
+        tail_len = max(0, content_limit - head_len - 10)
+        if tail_len > 100:
+            cleaned_content = cleaned_content[:head_len] + "\n...(略)...\n" + cleaned_content[-tail_len:]
+        else:
+            cleaned_content = cleaned_content[:content_limit]
     if summary_limit > 0 and cleaned_summary and len(cleaned_summary) > summary_limit:
         cleaned_summary = cleaned_summary[:summary_limit]
 

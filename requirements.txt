@@ -1,7 +1,7 @@
-fastapi==0.115.11
-starlette==0.46.2
+fastapi==0.120.4
+starlette==0.49.1
 uvicorn==0.34.0
-aiohttp==3.13.2
+aiohttp==3.13.5
 asyncpg==0.31.0
 aiosqlite==0.21.0
 SQLAlchemy==2.0.39

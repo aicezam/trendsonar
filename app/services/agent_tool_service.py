@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timedelta
 from itertools import combinations
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 
-import aiohttp
 from sqlalchemy import Text, cast, desc, func, or_, select
 from sqlalchemy.orm import defer
 
@@ -26,6 +24,8 @@ from app.models.topic import Topic, TopicTimelineItem
 from app.services.report_service import report_service
 from app.services.task_manager import task_manager
 from app.services.topic_service import topic_service
+from app.utils.agent_builtin_tools import BUILTIN_AGENT_TOOLS
+from app.utils.agent_custom_tool import execute_custom_http_tool
 from app.utils.agent_tool_config import delete_custom_agent_tool, load_custom_agent_tools, save_custom_agent_tool
 from app.utils.agent_web import compact_web_text, ensure_public_web_url, simple_web_search
 from app.utils.news_query import build_news_query_filters, serialize_news_item
@@ -41,173 +41,7 @@ from app.services.crawler_service import crawler_service
 
 logger = setup_logger("AgentToolService")
 REPORT_CREATE_COOLDOWN_SECONDS = 60
-CUSTOM_TOOL_TIMEOUT_SECONDS = 20
-CUSTOM_TOOL_MAX_RESPONSE_CHARS = 60000
-CUSTOM_TOOL_MAX_FIELD_CHARS = 3000
-CUSTOM_TOOL_MAX_OBJECT_KEYS = 80
-CUSTOM_TOOL_MAX_ITEMS = 20
-BLOCKED_CUSTOM_TOOL_HOSTS = {"metadata.google.internal"}
-BLOCKED_CUSTOM_TOOL_IPS = {"0.0.0.0", "169.254.169.254"}
-WEB_CRAWL_MAX_CHARS = 12000
-
-
-BUILTIN_AGENT_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "get_top_news",
-        "title": "热点新闻查询",
-        "description": "查询指定时间范围内的热点新闻 TopN，只返回新闻 ID 和标题。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "limit": {"type": "integer", "default": 20, "description": "返回数量，默认 20。"},
-            "date": {
-                "type": "string",
-                "default": "today",
-                "description": "today/24h/3d/7d/30d/week/month/year/all；30d 是滚动最近30天，month 是本月。",
-            },
-            "sort_by": {"type": "string", "default": "heat", "description": "heat 或 date。"},
-            "category": {"type": "string", "default": "", "description": "可选分类。"},
-            "region": {"type": "string", "default": "", "description": "可选地区。"},
-            "source": {"type": "string", "default": "", "description": "可选来源。"},
-        },
-    },
-    {
-        "name": "search_news",
-        "title": "关键词新闻搜索",
-        "description": "按多个关键词语义召回新闻，只返回新闻 ID 和标题。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "q": {"type": "string", "default": "", "description": "搜索关键词，可包含多个词或自然语言查询。"},
-            "limit": {"type": "integer", "default": 100, "description": "返回数量，默认 100；宽泛枚举或查漏可提高到 300。"},
-            "date": {"type": "string", "default": "all", "description": "时间范围；最近一个月请用 30d，本月请用 month。"},
-            "sort_by": {"type": "string", "default": "heat", "description": "heat 或 date。"},
-        },
-    },
-    {
-        "name": "get_news_detail",
-        "title": "新闻详情读取",
-        "description": "读取一个或多个新闻 ID 的详情、摘要、来源、关键词和实体。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "news_id": {"type": "integer", "default": 0, "description": "单个新闻 ID。"},
-            "news_ids": {"type": "array", "default": [], "description": "多个新闻 ID，一次最多 30 个。"},
-        },
-    },
-    {
-        "name": "list_topics",
-        "title": "专题列表查询",
-        "description": "查询已有活跃专题。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "q": {"type": "string", "default": "", "description": "专题关键词。"},
-            "limit": {"type": "integer", "default": 20, "description": "返回数量。"},
-            "date": {"type": "string", "default": "all", "description": "时间范围。"},
-            "sort_by": {"type": "string", "default": "updated", "description": "updated 或 heat。"},
-        },
-    },
-    {
-        "name": "get_topic_detail",
-        "title": "专题详情读取",
-        "description": "读取指定专题 ID 的详情、时间轴和相关新闻。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "topic_id": {"type": "integer", "default": 0, "description": "专题 ID。"},
-            "timeline_limit": {"type": "integer", "default": 80, "description": "时间轴节点数量。"},
-        },
-    },
-    {
-        "name": "get_report_analysis",
-        "title": "报告分析数据",
-        "description": "获取报告摘要、图表、词云和 Top 新闻。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "q": {"type": "string", "default": "", "description": "关键词，留空为全局。"},
-            "limit": {"type": "integer", "default": 50, "description": "分析样本数量。"},
-            "generate_ai": {"type": "boolean", "default": False, "description": "测试时建议保持 false。"},
-        },
-    },
-    {
-        "name": "create_keyword_report",
-        "title": "创建关键词报告",
-        "description": "生成指定关键词的报告缓存，属于写操作。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": False,
-        "parameters": {"keyword": {"type": "string", "default": "", "description": "报告关键词。"}},
-    },
-    {
-        "name": "create_event_topic",
-        "title": "创建事件专题",
-        "description": "创建某个新闻事件专题，属于写操作。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": False,
-        "parameters": {"name": {"type": "string", "default": "", "description": "专题名称。"}},
-    },
-    {
-        "name": "get_term_analysis",
-        "title": "词项分析",
-        "description": "查询关键词或实体的趋势、相关新闻、情感和共现词。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "term": {"type": "string", "default": "", "description": "词项名称。"},
-            "range": {"type": "string", "default": "year", "description": "30d/year/all。"},
-        },
-    },
-    {
-        "name": "web_search",
-        "title": "网页搜索",
-        "description": "查询公开网页搜索结果，只返回标题、URL 和简短摘要；适合补充站外资料。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "q": {"type": "string", "default": "TrendSonar 新闻", "description": "搜索关键词或自然语言问题。"},
-            "limit": {"type": "integer", "default": 5, "description": "返回数量，最多 10。"},
-        },
-    },
-    {
-        "name": "web_crawl_page",
-        "title": "网页正文抓取",
-        "description": "使用轻量抓取、Crawl4AI 和 Playwright 兜底读取公开网页正文。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "url": {"type": "string", "default": "https://example.com", "description": "公开 http/https 页面地址。"},
-            "max_chars": {"type": "integer", "default": 8000, "description": "返回正文最大字符数，最多 12000。"},
-        },
-    },
-    {
-        "name": "generate_news_image",
-        "title": "新闻图片生成",
-        "description": "将新闻 ID 或文字摘要渲染为 PNG 图片卡片，并返回可访问 URL。",
-        "kind": "builtin",
-        "enabled": True,
-        "safe_to_test": True,
-        "parameters": {
-            "news_id": {"type": "integer", "default": 0, "description": "可选新闻 ID，传入后自动读取标题、摘要、来源和时间。"},
-            "title": {"type": "string", "default": "TrendSonar 新闻图片", "description": "未传 news_id 时使用的图片标题。"},
-            "body": {"type": "string", "default": "这里是一段新闻摘要，可由智能体根据上下文生成。", "description": "未传 news_id 时使用的正文。"},
-            "source": {"type": "string", "default": "TrendSonar", "description": "来源。"},
-            "time_label": {"type": "string", "default": "", "description": "时间标签。"},
-            "theme": {"type": "string", "default": "default", "description": "default/dark/warm。"},
-        },
-    },
-]
+WEB_CRAWL_MAX_CHARS = 10000
 
 
 def _safe_limit(value: int, *, default: int, minimum: int = 1, maximum: int = 100) -> int:
@@ -296,176 +130,6 @@ def _serialize_news_brief(news: News) -> dict[str, Any]:
     """
 
     return {"id": news.id, "title": news.title or ""}
-
-
-def _render_template_value(value: Any, args: Dict[str, Any]) -> Any:
-    """
-    输入:
-    - `value`: 自定义工具执行器中的模板值
-    - `args`: 工具调用参数
-
-    输出:
-    - 用参数替换后的值
-
-    作用:
-    - 支持在 URL、查询参数、请求体和请求头中使用 `{name}` 形式引用工具入参。
-    """
-
-    if isinstance(value, str):
-        try:
-            template_args = defaultdict(str, {key: "" if val is None else val for key, val in args.items()})
-            return value.format_map(template_args)
-        except Exception:
-            return value
-    if isinstance(value, list):
-        return [_render_template_value(item, args) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _render_template_value(item, args) for key, item in value.items()}
-    return value
-
-
-def _drop_empty_values(data: Any) -> Any:
-    """
-    输入:
-    - `data`: 字典、列表或普通值
-
-    输出:
-    - 删除空字符串和空值后的结构
-
-    作用:
-    - 避免把可选参数的空值发送给外部 HTTP 接口。
-    """
-
-    if isinstance(data, dict):
-        return {
-            key: _drop_empty_values(value)
-            for key, value in data.items()
-            if value not in (None, "")
-        }
-    if isinstance(data, list):
-        return [_drop_empty_values(item) for item in data if item not in (None, "")]
-    return data
-
-
-def _ensure_safe_custom_tool_url(url: str) -> str:
-    """
-    输入:
-    - `url`: 自定义 HTTP 工具目标地址
-
-    输出:
-    - 校验后的 URL
-
-    作用:
-    - 限制自定义工具只能访问 http/https，并拦截高风险元数据地址。
-    """
-
-    clean_url = str(url or "").strip()
-    parsed = urlparse(clean_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("自定义工具 URL 必须是合法的 http/https 地址")
-    host = (parsed.hostname or "").lower()
-    if host in BLOCKED_CUSTOM_TOOL_HOSTS or host in BLOCKED_CUSTOM_TOOL_IPS:
-        raise ValueError("自定义工具 URL 指向被禁止的地址")
-    return clean_url
-
-
-def _extract_result_path(data: Any, path: str) -> Any:
-    """
-    输入:
-    - `data`: HTTP 响应 JSON
-    - `path`: 点号分隔路径，例如 `results`
-
-    输出:
-    - 路径对应的数据，路径不存在时返回原数据
-
-    作用:
-    - 让自定义工具可以从外部接口响应中截取主要结果数组。
-    """
-
-    current = data
-    for part in [item for item in str(path or "").split(".") if item]:
-        if isinstance(current, dict):
-            current = current.get(part)
-        elif isinstance(current, list):
-            try:
-                current = current[int(part)]
-            except (ValueError, IndexError):
-                return data
-        else:
-            return data
-        if current is None:
-            return data
-    return current
-
-
-def _compact_custom_tool_result(data: Any, *, result_path: str = "", item_fields: Optional[list[str]] = None, limit: int = 10) -> Any:
-    """
-    输入:
-    - `data`: 外部 HTTP 接口响应
-    - `result_path`: 可选结果路径
-    - `item_fields`: 可选字段白名单
-    - `limit`: 数组返回上限
-
-    输出:
-    - 控制体积后的工具结果
-
-    作用:
-    - 减少自定义工具返回给智能体的 token 体积。
-    """
-
-    def truncate_value(value: Any) -> Any:
-        if isinstance(value, str):
-            return value[:CUSTOM_TOOL_MAX_FIELD_CHARS] if len(value) > CUSTOM_TOOL_MAX_FIELD_CHARS else value
-        if isinstance(value, list):
-            return [truncate_value(item) for item in value[:safe_limit]]
-        if isinstance(value, dict):
-            return {
-                str(key): truncate_value(item)
-                for key, item in list(value.items())[:CUSTOM_TOOL_MAX_OBJECT_KEYS]
-            }
-        return value
-
-    selected = _extract_result_path(data, result_path) if result_path else data
-    safe_limit = _safe_limit(limit, default=10, maximum=CUSTOM_TOOL_MAX_ITEMS)
-    fields = [str(field) for field in (item_fields or []) if str(field).strip()]
-    if isinstance(selected, list):
-        rows = selected[:safe_limit]
-        if fields:
-            return [
-                {field: truncate_value(item.get(field)) for field in fields if isinstance(item, dict) and field in item}
-                if isinstance(item, dict)
-                else truncate_value(item)
-                for item in rows
-            ]
-        return truncate_value(rows)
-    if isinstance(selected, dict) and fields:
-        return {field: truncate_value(selected.get(field)) for field in fields if field in selected}
-    return truncate_value(selected)
-
-
-def _build_custom_tool_args(tool: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    输入:
-    - `tool`: 自定义工具配置
-    - `args`: 调用方显式传入的参数
-
-    输出:
-    - 已合并参数默认值的调用参数
-
-    作用:
-    - 让管理端配置的参数默认值在智能体调用时同样生效，避免 URL 模板缺少 `base_url` 等必填默认参数。
-    """
-
-    parameters = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {}
-    defaults = {
-        key: meta.get("default")
-        for key, meta in parameters.items()
-        if isinstance(meta, dict) and "default" in meta
-    }
-    merged = dict(defaults)
-    if isinstance(args, dict):
-        merged.update(args)
-    return merged
 
 
 def _serialize_topic(topic: Topic, effective_updated_time: Optional[datetime] = None) -> Dict[str, Any]:
@@ -741,78 +405,10 @@ class AgentToolService:
         - 外部 HTTP 工具执行结果
 
         作用:
-        - 执行管理端配置的 HTTP 自定义工具，使用户新增工具可被测试并被智能体调用。
+        - 委托 `execute_custom_http_tool` 安全执行管理端配置的 HTTP 自定义工具。
         """
 
-        clean_name = str(tool_name or "").strip()
-        tool = next((item for item in load_custom_agent_tools() if item.get("name") == clean_name), None)
-        if not tool:
-            return {"ok": False, "message": "自定义工具不存在"}
-        if tool.get("enabled") is False:
-            return {"ok": False, "message": "自定义工具已停用"}
-
-        executor = tool.get("executor") if isinstance(tool.get("executor"), dict) else {}
-        if not executor:
-            return {"ok": False, "message": "自定义工具缺少 executor 执行器配置"}
-        executor_type = str(executor.get("type") or "http").strip().lower()
-        if executor_type != "http":
-            return {"ok": False, "message": f"暂不支持的自定义工具执行器类型: {executor_type}"}
-
-        method = str(executor.get("method") or "GET").strip().upper()
-        if method not in {"GET", "POST"}:
-            return {"ok": False, "message": "自定义 HTTP 工具只支持 GET/POST"}
-
-        raw_args = _build_custom_tool_args(tool, args if isinstance(args, dict) else {})
-        rendered_url = _render_template_value(executor.get("url") or "", raw_args)
-        try:
-            url = _ensure_safe_custom_tool_url(str(rendered_url))
-        except ValueError as exc:
-            return {"ok": False, "message": str(exc)}
-
-        query_params = _drop_empty_values(_render_template_value(executor.get("query") or {}, raw_args))
-        headers = _drop_empty_values(_render_template_value(executor.get("headers") or {}, raw_args))
-        body = _drop_empty_values(_render_template_value(executor.get("body") or {}, raw_args))
-        result_path = str(executor.get("result_path") or "")
-        item_fields = executor.get("item_fields") if isinstance(executor.get("item_fields"), list) else []
-        limit_value = raw_args.get("limit") or executor.get("limit") or 10
-        timeout_seconds = _safe_limit(executor.get("timeout", CUSTOM_TOOL_TIMEOUT_SECONDS), default=CUSTOM_TOOL_TIMEOUT_SECONDS, maximum=60)
-
-        started = time.perf_counter()
-        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                if method == "POST":
-                    response_ctx = session.post(url, params=query_params, json=body or None, headers=headers or None)
-                else:
-                    response_ctx = session.get(url, params=query_params, headers=headers or None)
-                async with response_ctx as resp:
-                    text = await resp.text()
-                    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
-                    if len(text) > CUSTOM_TOOL_MAX_RESPONSE_CHARS:
-                        text = text[:CUSTOM_TOOL_MAX_RESPONSE_CHARS]
-                    try:
-                        payload: Any = await resp.json(content_type=None)
-                    except Exception:
-                        payload = text
-                    compact = _compact_custom_tool_result(
-                        payload,
-                        result_path=result_path,
-                        item_fields=item_fields,
-                        limit=_safe_limit(limit_value, default=10, maximum=CUSTOM_TOOL_MAX_ITEMS),
-                    )
-                    if isinstance(compact, str) and len(compact) > CUSTOM_TOOL_MAX_RESPONSE_CHARS:
-                        compact = compact[:CUSTOM_TOOL_MAX_RESPONSE_CHARS]
-                    return {
-                        "ok": 200 <= resp.status < 300,
-                        "tool": clean_name,
-                        "status": resp.status,
-                        "elapsed_ms": elapsed_ms,
-                        "items": compact if isinstance(compact, list) else None,
-                        "data": None if isinstance(compact, list) else compact,
-                    }
-        except Exception as exc:
-            logger.warning(f"自定义工具执行失败: tool={clean_name}, url={url}, error={exc}")
-            return {"ok": False, "tool": clean_name, "message": str(exc)}
+        return await execute_custom_http_tool(tool_name=tool_name, args=args)
 
     async def web_search(self, *, q: str, limit: int = 5) -> Dict[str, Any]:
         """
@@ -852,7 +448,7 @@ class AgentToolService:
             return {"ok": False, "message": str(exc)}
 
         started = time.perf_counter()
-        content = await crawler_service.crawl_content(clean_url)
+        content = await crawler_service.crawl_content(clean_url, enforce_public_url=True)
         elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
         text = compact_web_text(content or "", safe_chars)
         return {
@@ -914,7 +510,8 @@ class AgentToolService:
             return {"ok": False, "message": "title/body 不能为空"}
 
         try:
-            result = generate_news_text_image(
+            result = await asyncio.to_thread(
+                generate_news_text_image,
                 title=clean_title,
                 body=clean_body,
                 source=clean_source,
@@ -1043,8 +640,8 @@ class AgentToolService:
                 date=date or "all",
                 start_date=_clean_optional_text(start_date),
                 end_date=_clean_optional_text(end_date),
-                category=None,
-                region=None,
+                category=_clean_optional_text(category),
+                region=_clean_optional_text(region),
                 source=_clean_optional_text(source),
             )
             query_variants = build_search_query_variants(
@@ -1067,12 +664,12 @@ class AgentToolService:
                     stmt,
                     effective_query,
                     offset=0,
-                    limit=max(safe_limit * 12, 300),
-                    candidate_limit=3000,
+                    limit=max(safe_limit * 6, 200),
+                    candidate_limit=2000,
                     min_score=0.16 if index == 0 else 0.14,
                     text_terms=terms,
                     log_prefix=f"智能体工具 search_news#{index + 1}",
-                    use_embedding=False,
+                    use_embedding=(index == 0),
                 )
                 total_elapsed_ms += search_result.elapsed_ms
                 used_embedding = used_embedding or search_result.used_embedding
@@ -1217,6 +814,17 @@ class AgentToolService:
                 stmt = stmt.where(Topic.updated_time >= now - timedelta(days=3))
             elif date == "7d":
                 stmt = stmt.where(Topic.updated_time >= now - timedelta(days=7))
+            elif date == "30d":
+                stmt = stmt.where(Topic.updated_time >= now - timedelta(days=30))
+            elif date == "week":
+                week_start = datetime.combine((now - timedelta(days=now.weekday())).date(), datetime.min.time())
+                stmt = stmt.where(Topic.updated_time >= week_start)
+            elif date == "month":
+                month_start = datetime.combine(now.replace(day=1).date(), datetime.min.time())
+                stmt = stmt.where(Topic.updated_time >= month_start)
+            elif date == "year":
+                year_start = datetime.combine(now.replace(month=1, day=1).date(), datetime.min.time())
+                stmt = stmt.where(Topic.updated_time >= year_start)
 
             if sort_by == "heat":
                 stmt = stmt.order_by(desc(Topic.heat_score), desc(Topic.updated_time), desc(Topic.id))
@@ -1226,20 +834,10 @@ class AgentToolService:
             rows = (await db.execute(stmt.limit(safe_limit))).scalars().all()
             return {"q": query, "total": len(rows), "items": [_serialize_topic(row) for row in rows]}
 
-    async def get_topic_detail(self, *, topic_id: int, timeline_limit: int = 80) -> Dict[str, Any]:
-        """
-        输入:
-        - `topic_id`: 专题 ID
-        - `timeline_limit`: 时间轴节点上限
+    async def get_topic_detail(self, *, topic_id: int, timeline_limit: int = 30) -> Dict[str, Any]:
+        """读取专题上下文，限制时间轴、综述与新闻卡片体积防止 Agent 上下文 Token 爆炸。"""
 
-        输出:
-        - 专题详情、时间轴和关联新闻
-
-        作用:
-        - 读取某个专题的完整上下文，供智能体总结事件进展。
-        """
-
-        safe_limit = _safe_limit(timeline_limit, default=80, maximum=200)
+        safe_limit = _safe_limit(timeline_limit, default=30, maximum=80)
         async with AsyncSessionLocal() as db:
             topic = (await db.execute(select(Topic).where(Topic.id == int(topic_id)))).scalar_one_or_none()
             if not topic:
@@ -1261,23 +859,27 @@ class AgentToolService:
                     await db.execute(
                         select(News)
                         .options(defer(News.content), defer(News.embedding))
-                        .where(News.id.in_(list(news_ids)))
+                        .where(News.id.in_(list(news_ids)[:40]))
                         .order_by(desc(News.publish_date))
-                        .limit(80)
+                        .limit(20)
                     )
                 ).scalars().all()
-                news_cards = [serialize_news_item(row) for row in news_rows]
+                for row in news_rows:
+                    card = serialize_news_item(row)
+                    if card.get("summary"):
+                        card["summary"] = str(card["summary"])[:240]
+                    news_cards.append(card)
 
             timeline = [
                 {
                     "id": item.id,
                     "time": item.event_time.isoformat() if item.event_time else None,
-                    "content": item.content,
+                    "content": str(item.content or "")[:300],
                     "news_id": item.news_id,
                     "news_title": item.news_title,
                     "source_name": item.source_name,
                     "source_url": item.source_url,
-                    "sources": item.sources or [],
+                    "sources": (item.sources or [])[:4],
                 }
                 for item in items
             ]
@@ -1285,7 +887,7 @@ class AgentToolService:
             return {
                 "found": True,
                 "topic": _serialize_topic(topic),
-                "record": topic.record,
+                "record": str(topic.record or "")[:6000],
                 "timeline": timeline,
                 "news": news_cards,
             }
@@ -1384,6 +986,7 @@ class AgentToolService:
             region=_clean_optional_text(region),
             source=_clean_optional_text(source),
             limit=_safe_limit(limit, default=100, maximum=200),
+            trigger_background_ai=True,
         )
         if not report_id:
             return {"created": False, "message": "报告创建失败"}
@@ -1622,11 +1225,19 @@ class AgentToolService:
         """
 
         charts = data.get("charts") or {}
+        compact_news = []
+        for item in (data.get("top_news") or [])[:15]:
+            if isinstance(item, dict):
+                compact_news.append({
+                    **item,
+                    "summary": str(item.get("summary") or "")[:240],
+                })
+        raw_ai = str(data.get("ai_analysis") or "")
         return {
             "id": data.get("id"),
             "params": data.get("params") or {},
             "summary": data.get("summary") or {},
-            "top_news": (data.get("top_news") or [])[:20],
+            "top_news": compact_news,
             "charts": {
                 "source": (charts.get("source") or [])[:10],
                 "word_cloud": (charts.get("word_cloud") or [])[:20],
@@ -1635,7 +1246,7 @@ class AgentToolService:
                 "pos_keywords": (charts.get("pos_keywords") or [])[:10],
                 "trend": charts.get("trend") or {},
             },
-            "ai_analysis": data.get("ai_analysis"),
+            "ai_analysis": raw_ai[:8000] + ("...(已截断)" if len(raw_ai) > 8000 else ""),
         }
 
     def _term_match_conditions(self, query: str) -> Any:

@@ -21,7 +21,9 @@ from app.core.config import get_settings
 from app.core.logger import setup_logger
 from app.core.exceptions import AIConfigurationError, AIServiceUnavailableError
 from app.core.prompts import prompt_manager
+from app.services.ai_topic_mixin import AITopicMixin
 from app.services.concurrency_service import concurrency_service
+from app.utils.ai_json import extract_json_value, normalize_sentiment_result, parse_bool_value
 from app.utils.title_tools import normalize_refined_title, should_refine_title
 from app.utils.tools import normalize_regions_to_countries
 
@@ -32,7 +34,7 @@ _ai_task_retry_enabled: ContextVar[bool] = ContextVar("ai_task_retry_enabled", d
 _ai_task_retry_label: ContextVar[str] = ContextVar("ai_task_retry_label", default="后台任务")
 
 
-class AIService:
+class AIService(AITopicMixin):
     """
     输入:
     - AI 配置（主/备模型、并发限制、Embedding 配置）
@@ -216,6 +218,7 @@ class AIService:
         system: str = "",
         semaphore: asyncio.Semaphore | None = None,
         failure_state: Optional[Dict[str, str]] = None,
+        temperature: float = 0.6,
     ) -> Optional[str]:
         """
         输入:
@@ -254,7 +257,7 @@ class AIService:
                 return await client.chat.completions.create(
                     model=model,
                     messages=messages,
-                    temperature=0.6,
+                    temperature=temperature,
                     timeout=120,
                     extra_body=extra_body if extra_body else None,
                 )
@@ -310,46 +313,44 @@ class AIService:
             logger.error(f"❌ AI 调用异常 ({model}): {e}")
             return None
 
-    async def chat_completion(self, prompt: str, system_prompt: str = "", route_key: str = None) -> str:
-        """
-        输入:
-        - `prompt`: 用户提示词
-        - `system_prompt`: 系统提示词（可选）
-        - `route_key`: 配置路由键（可选，如 "REPORT", "SUMMARY" 等）
+    async def chat_completion(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        route_key: str = None,
+        *,
+        temperature: float = 0.4,
+    ) -> Optional[str]:
+        """执行对话补全；所有路由失败时返回 None，避免将错误文案写入数据库。"""
+        prefer_backup = self._get_prefer_backup(route_key) if route_key else False
+        return await self._call_llm_with_routes(
+            prompt,
+            system_prompt,
+            prefer_backup=prefer_backup,
+            temperature=temperature,
+        )
 
-        输出:
-        - 模型回复文本（保证返回字符串）
-
-        作用:
-        - 执行一次对话补全；根据 route_key 选择主/备通道策略
-        """
-        prefer_backup = False
-        if route_key:
-            prefer_backup = self._get_prefer_backup(route_key)
-        
-        res = await self._call_llm_with_routes(prompt, system_prompt, prefer_backup=prefer_backup)
-        if res:
-            return res
-
-        return "AI 服务暂时不可用（请先在管理页完善 AI 配置）"
-
-    async def stream_completion(self, prompt: str, system_prompt: str = "", route_key: Optional[str] = None) -> AsyncIterator[str]:
+    async def stream_completion(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        route_key: Optional[str] = None,
+        *,
+        temperature: float = 0.45,
+    ) -> AsyncIterator[str]:
+        """流式补全；无配置或全路由失败时显式抛出异常，避免将报错文案落库为正常正文。"""
         if not str(prompt or "").strip():
-            yield "AI 请求内容为空"
-            return
+            raise ValueError("AI 请求内容为空")
 
-        prefer_backup = False
-        if route_key:
-            prefer_backup = self._get_prefer_backup(route_key)
-
+        prefer_backup = self._get_prefer_backup(route_key) if route_key else False
         routes = self._iter_llm_routes(prefer_backup)
         if not routes:
-            yield "AI 服务暂时不可用（请先在管理页完善 AI 配置）"
-            return
-            # raise AIConfigurationError("AI 服务暂时不可用（请先在管理页完善 AI 配置）")
+            raise AIConfigurationError("AI 服务未配置，请先在管理页完善 AI 配置")
+
         last_error: Optional[Exception] = None
 
         for idx, route in enumerate(routes):
+            yielded_any = False
             try:
                 async with AsyncOpenAI(api_key=route["api_key"], base_url=route["base_url"], default_headers=self._ai_default_headers()) as client:
                     extra_body = {}
@@ -360,7 +361,7 @@ class AIService:
                         model=route["model"],
                         messages=self._build_chat_messages(prompt, system_prompt),
                         stream=True,
-                        temperature=0.6,
+                        temperature=temperature,
                         timeout=120,
                         extra_body=extra_body if extra_body else None,
                     )
@@ -370,19 +371,23 @@ class AIService:
                             continue
                         content = chunk.choices[0].delta.content
                         if content:
+                            yielded_any = True
                             yield content
-                    return
+                    if yielded_any:
+                        return
+                    raise RuntimeError(f"模型 {route['model']} 返回空流")
             except Exception as e:
                 last_error = e
                 logger.error(f"流式补全路由失败: {e}")
+                if yielded_any:
+                    raise AIServiceUnavailableError(f"流式输出中途中断: {e}") from e
                 if idx < len(routes) - 1:
                     next_route = routes[idx + 1]
                     logger.warning(
                         f"⚠️ 流式路由 {route['model']} ({route['type']}) 失败，切换到 -> {next_route['model']} ({next_route['type']})"
                     )
 
-        if last_error:
-            logger.error(f"所有流式路由均失败: {last_error}")
+        raise AIServiceUnavailableError(f"所有可用 AI 流式路由均失败: {last_error}")
 
     async def batch_evaluate_topic_quality(self, topics: List[Dict[str, str]], existing_topics: List[Dict[str, str]] = None) -> List[Dict[str, str]]:
         """
@@ -457,49 +462,42 @@ class AIService:
         )
         
         if not res:
-            logger.warning("⚠️ 专题质量评估失败，默认全部保留")
-            return topics
-            
+            logger.warning("⚠️ 专题质量评估失败（fail-closed），本批不放行")
+            return []
+
         try:
-            clean = res.replace("```json", "").replace("```", "").strip()
-            # 尝试提取 JSON 数组
-            start = clean.find("[")
-            end = clean.rfind("]")
-            if start != -1 and end != -1:
-                clean = clean[start : end + 1]
-                
-            results = json.loads(clean)
-            
+            results = extract_json_value(res, list)
+            if not isinstance(results, list):
+                logger.warning("   ⚠️ 质量评估返回格式异常（fail-closed），本批不放行")
+                return []
+
             valid_topics = []
-            if isinstance(results, list):
-                for item in results:
-                    idx = item.get("index")
-                    is_valid = item.get("valid")
-                    reason = item.get("reason", "无理由")
-                    
-                    if isinstance(idx, int) and 0 <= idx < len(topics):
-                        topic_name = topics[idx].get("name")
-                        if is_valid:
-                            logger.info(f"   ✅ [通过] {topic_name}: {reason}")
-                            valid_topics.append(topics[idx])
-                        else:
-                            logger.info(f"   ❌ [拒绝] {topic_name}: {reason}")
-            else:
-                # 如果结构错误则降级处理
-                logger.warning("   ⚠️ 质量评估返回格式异常，解析失败，保留所有")
-                return topics
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                idx = item.get("index")
+                is_valid = parse_bool_value(item.get("valid"), default=False)
+                reason = item.get("reason", "无理由")
+
+                if isinstance(idx, int) and 0 <= idx < len(topics):
+                    topic_name = topics[idx].get("name")
+                    if is_valid:
+                        logger.info(f"   ✅ [通过] {topic_name}: {reason}")
+                        valid_topics.append(topics[idx])
+                    else:
+                        logger.info(f"   ❌ [拒绝] {topic_name}: {reason}")
 
             if len(valid_topics) < len(topics):
                 removed_count = len(topics) - len(valid_topics)
                 logger.info(f"🗑️ 过滤掉了 {removed_count} 个宽泛/低质量专题")
-                
+
             return valid_topics
-            
+
         except AIConfigurationError:
             raise
         except Exception as e:
-            logger.error(f"❌ 解析质量评估结果失败: {e}\nRaw: {res}")
-            return topics
+            logger.error(f"❌ 解析质量评估结果失败（fail-closed）: {e}\nRaw: {res}")
+            return []
 
     async def propose_topics_from_titles(self, titles: List[str]) -> List[Dict[str, str]]:
         """
@@ -614,20 +612,15 @@ class AIService:
             user_prompt,
             system_prompt,
             prefer_backup=self._get_prefer_backup("SUMMARY"),
+            temperature=0.1,
         )
         if not res:
             return []
 
         try:
-            clean_res = res.strip()
-            if "```" in clean_res:
-                start = clean_res.find("{")
-                end = clean_res.rfind("}")
-                if start != -1 and end != -1:
-                    clean_res = clean_res[start : end + 1]
-            data = json.loads(clean_res)
+            data = extract_json_value(res, dict)
             items = data.get("items", []) if isinstance(data, dict) else []
-            return items if isinstance(items, list) else []
+            return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
         except AIConfigurationError:
             raise
         except Exception as e:
@@ -746,56 +739,32 @@ class AIService:
         user_prompt = prompt_manager.get_user_prompt("sentiment_analysis_single", title=title, content=content[:1000])
 
         prefer_backup = self._get_prefer_backup("SENTIMENT")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
+        res = await self._call_llm_with_routes(
+            user_prompt,
+            system_prompt,
+            prefer_backup=prefer_backup,
+            temperature=0.1,
+        )
         if res:
             try:
-                clean_res = res.strip()
-                if "```" in clean_res:
-                    start = clean_res.find("{")
-                    end = clean_res.rfind("}")
-                    if start != -1 and end != -1:
-                        clean_res = clean_res[start : end + 1]
-                data = json.loads(clean_res)
-                if "score" in data and "label" in data:
-                    data["category"] = self._normalize_category(data.get("category", ""))
-                    data["region"] = normalize_regions_to_countries(data.get("region"))
-                    if not data.get("region") or data.get("region") in ["其他", "未知"]:
-                        data["region"] = "全球"
-
-                    # 补全可能缺失的字段，防止 KeyError
-                    if "keywords" not in data:
-                        data["keywords"] = []
-                    if "entities" not in data:
-                        data["entities"] = []
-
-                    return data
+                data = extract_json_value(res, dict)
+                normalized = normalize_sentiment_result(
+                    data,
+                    normalize_category=self._normalize_category,
+                    normalize_region=normalize_regions_to_countries,
+                )
+                if normalized is not None:
+                    return normalized
             except AIConfigurationError:
                 raise
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"单条情感分析 JSON 解析失败: {e}")
 
-        return {
-            "score": 50,
-            "label": "中立",
-            "category": "其他",
-            "region": "其他",
-            "keywords": [],
-            "entities": [],
-        }
+        # 失败返回 None，避免伪造中立/其他数据写入数据库
+        return None
 
     async def batch_analyze_sentiment(self, news_items: List[Dict], follow_keywords: str = "") -> Dict[int, Dict]:
-        """
-        输入:
-        - `news_items`: 待分析新闻列表（至少包含 id/title）
-        - `follow_keywords`: 关注关键词；不为空时额外返回 follow_match
-
-        输出:
-        - `id -> 分析结果` 的映射
-
-        作用:
-        - 对多条新闻进行批量快速分析，用于提升吞吐与降低成本
-        - 可在同一次分析中判断新闻是否符合关注关键词范围
-        """
+        """批量情感与分类分析（结构化校验 + fail-closed 关注词判定）。"""
 
         if not news_items:
             return {}
@@ -818,38 +787,34 @@ class AIService:
             user_prompt,
             system_prompt,
             prefer_backup=self._get_prefer_backup("SENTIMENT"),
+            temperature=0.1,
         )
 
         if not res:
             return {}
 
         try:
-            clean_res = res.strip()
-            # 无论是否包含 markdown 标记，都优先尝试提取 JSON 数组
-            start = clean_res.find("[")
-            end = clean_res.rfind("]")
-            if start != -1 and end != -1:
-                clean_res = clean_res[start : end + 1]
-            else:
-                # 兜底清理
-                clean_res = clean_res.replace("```json", "").replace("```", "").strip()
-
-            results_list = json.loads(clean_res)
-
+            results_list = extract_json_value(res, list)
             result_map: Dict[int, Dict] = {}
             if isinstance(results_list, list):
                 for item in results_list:
-                    if "id" in item:
-                        try:
-                            item_id = int(item["id"])
-                        except (TypeError, ValueError):
-                            continue
-                        if "category" in item:
-                            item["category"] = self._normalize_category(item["category"])
-                        item["region"] = normalize_regions_to_countries(item.get("region"))
-                        if follow_keywords:
-                            item["follow_match"] = self._parse_bool_value(item.get("follow_match"), default=True)
-                        result_map[item_id] = item
+                    if not isinstance(item, dict) or "id" not in item:
+                        continue
+                    try:
+                        item_id = int(item["id"])
+                    except (TypeError, ValueError):
+                        continue
+                    normalized = normalize_sentiment_result(
+                        item,
+                        normalize_category=self._normalize_category,
+                        normalize_region=normalize_regions_to_countries,
+                    )
+                    if normalized is None:
+                        continue
+                    if follow_keywords:
+                        normalized["follow_match"] = parse_bool_value(item.get("follow_match"), default=False)
+                    normalized["id"] = item_id
+                    result_map[item_id] = normalized
             return result_map
 
         except AIConfigurationError:
@@ -935,6 +900,7 @@ class AIService:
         system_prompt: str,
         prefer_backup: Optional[bool] = None,
         stop_on_unavailable: Optional[bool] = None,
+        temperature: float = 0.6,
     ) -> Optional[str]:
         """
         输入:
@@ -982,6 +948,7 @@ class AIService:
                         user_prompt,
                         system_prompt,
                         failure_state=failure_state,
+                        temperature=temperature,
                     )
 
                 if res:
@@ -1023,322 +990,6 @@ class AIService:
 
         raise AIServiceUnavailableError(f"AI 服务在 3 次退避重试后仍不可用，停止本次{task_label}。{last_detail}")
         return None
-
-
-    def _extract_json_array_text(self, text: str) -> str:
-        """
-        输入:
-        - `text`: 大模型返回文本
-
-        输出:
-        - 尽量提取出的 JSON 数组文本
-
-        作用:
-        - 兼容模型偶尔包裹 Markdown 或解释文字的情况。
-        """
-
-        clean = str(text or "").replace("```json", "").replace("```", "").strip()
-        start = clean.find("[")
-        end = clean.rfind("]")
-        if start != -1 and end != -1 and end > start:
-            return clean[start : end + 1]
-        return clean
-
-    async def evaluate_topic_candidates(
-        self,
-        candidates: List[Dict[str, Any]],
-        existing_topics: Optional[List[Dict[str, Any]]] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - `candidates`: 程序聚类出的候选事件证据包
-        - `existing_topics`: 现有活跃专题列表
-
-        输出:
-        - 审核决策列表，包含 create/merge/reject
-
-        作用:
-        - 只让大模型审核高价值候选簇，避免从大量标题中自由生成专题。
-        """
-
-        if not candidates:
-            return []
-        if not (self._has_main_llm() or self._has_backup_llm()):
-            logger.warning("⚠️ 未配置 LLM，候选专题审核跳过")
-            return []
-
-        batch_size = max(1, getattr(settings, "TOPIC_DISCOVERY_AI_BATCH_SIZE", 15))
-        existing_topics = existing_topics or []
-        limited_existing = [
-            {
-                "id": item.get("id"),
-                "name": item.get("name"),
-                "summary": str(item.get("summary") or item.get("description") or "")[:180],
-            }
-            for item in existing_topics[:50]
-        ]
-        existing_topics_text = json.dumps(limited_existing, ensure_ascii=False, default=str)
-        # 该提示词不需要变量插值，直接读取原文可兼容已缓存的历史提示词。
-        system_prompt = prompt_manager.get_prompt("topic_candidate_evaluation").get("system_prompt", "")
-        prefer_backup = self._get_prefer_backup("TOPIC_EVAL")
-
-        decisions: List[Dict[str, Any]] = []
-        for start in range(0, len(candidates), batch_size):
-            batch = candidates[start : start + batch_size]
-            candidates_text = json.dumps(batch, ensure_ascii=False, default=str)
-            user_prompt = prompt_manager.get_user_prompt(
-                "topic_candidate_evaluation",
-                existing_topics_text=existing_topics_text,
-                candidates_text=candidates_text,
-            )
-            logger.info(f"🤖 审核候选专题事件簇: {len(batch)} 个")
-            res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-            if not res:
-                logger.warning("⚠️ 候选专题审核失败，本批次默认不放行")
-                continue
-
-            try:
-                results = json.loads(self._extract_json_array_text(res))
-            except AIConfigurationError:
-                raise
-            except Exception as e:
-                logger.error(f"❌ 候选专题审核解析失败: {e}\nRaw: {res}")
-                continue
-
-            if not isinstance(results, list):
-                logger.warning("⚠️ 候选专题审核返回结构不是数组，本批次跳过")
-                continue
-
-            for item in results:
-                if not isinstance(item, dict):
-                    continue
-                cluster_id = str(item.get("cluster_id") or "").strip()
-                decision = str(item.get("decision") or "reject").strip().lower()
-                if decision not in {"create", "merge", "reject"}:
-                    decision = "reject"
-                existing_topic_id = item.get("existing_topic_id")
-                try:
-                    existing_topic_id = int(existing_topic_id) if existing_topic_id is not None else None
-                except (TypeError, ValueError):
-                    existing_topic_id = None
-                decisions.append(
-                    {
-                        "cluster_id": cluster_id,
-                        "decision": decision,
-                        "name": str(item.get("name") or "").strip()[:80],
-                        "summary": str(item.get("summary") or "").strip()[:600],
-                        "existing_topic_id": existing_topic_id,
-                        "reason": str(item.get("reason") or "").strip()[:300],
-                    }
-                )
-
-        return decisions
-
-
-
-    async def verify_topic_match_batch(self, tasks: List[Dict[str, str]]) -> List[Tuple[bool, str]]:
-        """
-        输入:
-        - tasks: 任务列表，包含 {"topic_name": ..., "topic_summary": ..., "news_title": ..., "news_summary": ...}
-
-        输出:
-        - 结果列表，包含 (是否匹配, 理由)
-        """
-        if not tasks:
-            return []
-
-        # 记录请求内容
-        logger.info(f"🤖 批量核验专题匹配: {len(tasks)} 组")
-        for i, t in enumerate(tasks[:3]):  # 记录前 3 条用于预览
-            logger.info(f"   [{i}] 专题: {t['topic_name']} <-> 新闻: {t['news_title']}")
-
-        system_prompt = prompt_manager.get_system_prompt("topic_match_batch")
-
-        tasks_text = ""
-        for idx, task in enumerate(tasks):
-            tasks_text += (
-                f"--- 第 {idx+1} 组 ---\n"
-                f"【专题】{task['topic_name']}\n"
-                f"【专题概览】{(task['topic_summary'] or '')[:300]}\n"
-                f"【新闻标题】{task['news_title']}\n"
-                f"【新闻摘要】{(task['news_summary'] or '')[:300]}\n"
-            )
-            
-        user_prompt = prompt_manager.get_user_prompt("topic_match_batch", tasks_text=tasks_text)
-
-        prefer_backup = self._get_prefer_backup("TOPIC_MATCH")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        if not res:
-            return [(False, "AI调用失败")] * len(tasks)
-
-        try:
-            clean = res.strip()
-            if "```" in clean:
-                start = clean.find("[")
-                end = clean.rfind("]")
-                if start != -1 and end != -1:
-                    clean = clean[start : end + 1]
-            results = json.loads(clean)
-            
-            output = []
-            if isinstance(results, list):
-                for item in results:
-                    is_match = bool(item.get("match", False))
-                    reason = item.get("reason", "无理由")
-                    output.append((is_match, reason))
-                
-                # 确保长度匹配
-                if len(output) < len(tasks):
-                    output.extend([(False, "返回数量不足")] * (len(tasks) - len(output)))
-                
-                return output[:len(tasks)]
-        except AIConfigurationError:
-            raise
-        except Exception as e:
-            logger.error(f"批量专题核验解析失败: {e}")
-
-        return [(False, "解析异常")] * len(tasks)
-
-
-
-
-    async def generate_daily_timeline_events(self, date_str: str, news_items: List[Dict[str, Any]], topic_name: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - date_str: "YYYY-MM-DD"
-        - news_items: List of {"id": ..., "title": ..., "summary": ...}
-        - topic_name: Optional topic name to focus on
-
-        输出:
-        - List of events: [{"content": "...", "source_ids": [id1, id2...]}, ...]
-        """
-        if not news_items:
-            return []
-
-        logger.info(f"🤖 正在为 {date_str} 合成时间轴事件 (共 {len(news_items)} 条新闻)...")
-        
-        focus_instruction = ""
-        if topic_name:
-            focus_instruction = prompt_manager.get_user_prompt("topic_timeline_focus", topic_name=topic_name)
-
-        system_prompt = prompt_manager.get_system_prompt("topic_timeline_generation", focus_instruction=focus_instruction)
-
-        topic_focus = ""
-        if topic_name:
-            topic_focus = f"专题名称：{topic_name}\n"
-        
-        news_list = ""
-        for item in news_items:
-            news_list += f"[ID: {item['id']}] {item['title']}\n摘要: {(item['summary'] or '')[:100]}\n\n"
-            
-        user_prompt = prompt_manager.get_user_prompt("topic_timeline_generation", date_str=date_str, topic_focus=topic_focus, news_list=news_list)
-
-        prefer_backup = self._get_prefer_backup("TOPIC_TIMELINE")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        
-        if not res:
-            return []
-            
-        try:
-            clean = res.strip()
-            if "```" in clean:
-                start = clean.find("[")
-                end = clean.rfind("]")
-                if start != -1 and end != -1:
-                    clean = clean[start : end + 1]
-            events = json.loads(clean)
-            return events
-        except AIConfigurationError:
-            raise
-        except Exception as e:
-            logger.error(f"❌ 解析时间轴合成结果失败: {e}\nRaw: {res}")
-            return []
-
-    async def regenerate_timeline_item_summary(
-        self,
-        topic_name: str,
-        event_time: str,
-        current_content: str,
-        news_items: List[Dict[str, Any]],
-    ) -> Optional[str]:
-        """
-        输入:
-        - `topic_name`: 专题名称
-        - `event_time`: 时间轴节点时间
-        - `current_content`: 当前节点摘要
-        - `news_items`: 节点关联新闻，包含标题、摘要、来源等
-
-        输出:
-        - 新的时间轴节点摘要；生成失败返回 None
-
-        作用:
-        - 针对单个时间轴节点重新生成更清晰的摘要，供详情页局部刷新使用。
-        """
-
-        if not news_items:
-            return None
-
-        news_lines: List[str] = []
-        for idx, item in enumerate(news_items[:8], start=1):
-            title = str(item.get("title") or "").strip()
-            source = str(item.get("source") or "").strip()
-            summary = str(item.get("summary") or item.get("content") or "").replace("\n", " ").strip()
-            news_lines.append(f"{idx}. 标题：{title}\n来源：{source or '未知来源'}\n摘要：{summary[:260]}")
-
-        system_prompt = prompt_manager.get_system_prompt("topic_timeline_item_refresh")
-        user_prompt = prompt_manager.get_user_prompt(
-            "topic_timeline_item_refresh",
-            topic_name=topic_name,
-            event_time=event_time,
-            current_content=(current_content or "")[:600],
-            news_list="\n\n".join(news_lines),
-        )
-
-        prefer_backup = self._get_prefer_backup("TOPIC_TIMELINE")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        if not res:
-            return None
-
-        return res.replace("```", "").strip().strip('"').strip()
-
-    async def check_topic_duplicate(
-        self,
-        new_name: str,
-        new_desc: str,
-        existing_name: str,
-        existing_desc: str
-    ) -> Tuple[bool, str]:
-        """
-        判断两个专题是否实质上是同一个事件。
-        """
-        system_prompt = prompt_manager.get_system_prompt("topic_duplicate_check")
-        user_prompt = prompt_manager.get_user_prompt(
-            "topic_duplicate_check",
-            new_name=new_name,
-            new_desc=new_desc[:500],
-            existing_name=existing_name,
-            existing_desc=existing_desc[:500]
-        )
-        
-        prefer_backup = self._get_prefer_backup("TOPIC_MATCH")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        if not res:
-            return False, "AI调用失败"
-            
-        clean = res.strip()
-        try:
-            if "```" in clean:
-                start = clean.find("{")
-                end = clean.rfind("}")
-                if start != -1 and end != -1:
-                    clean = clean[start : end + 1]
-            data = json.loads(clean)
-            return bool(data.get("duplicate", False)), data.get("reason", "无理由")
-        except Exception:
-            lowered = clean.lower()
-            if "true" in lowered and "false" not in lowered:
-                return True, "解析失败(fallback: true)"
-            return False, "解析失败"
 
     async def stream_chat(self, query: str, context: str, model_type: str = "main") -> AsyncIterator[str]:
         """
@@ -1550,18 +1201,14 @@ class AIService:
             # 尝试修复 Python 风格的布尔值
             clean_res = clean_res.replace("True", "true").replace("False", "false")
 
-            try:
-                results = json.loads(clean_res)
-            except json.JSONDecodeError:
-                # 尝试使用正则提取布尔值
-                bool_matches = re.findall(r'\b(true|false)\b', clean_res, re.IGNORECASE)
+            results = extract_json_value(res, list)
+            if results is None:
+                bool_matches = re.findall(r'\b(true|false)\b', res, re.IGNORECASE)
                 if len(bool_matches) == len(pairs):
                     results = [b.lower() == 'true' for b in bool_matches]
-                else:
-                    raise
 
             if isinstance(results, list) and len(results) == len(pairs):
-                return [bool(x) for x in results]
+                return [parse_bool_value(x, default=False) for x in results]
 
             logger.error(f"❌ 批量核验返回格式错误: {results} (预期长度: {len(pairs)})")
         except AIConfigurationError:
@@ -1572,76 +1219,4 @@ class AIService:
         return [False] * len(pairs)
 
 
-    async def generate_topic_initial_summary(self, topic_name: str, news_list: List[Dict[str, str]]) -> str:
-        """
-        输入:
-        - `topic_name`: 专题名称
-        - `news_list`: 新闻列表 [{"title": "...", "content": "..."}, ...]
-
-        输出:
-        - 专题初始事实摘要（纯文本）
-
-        作用:
-        - 生成基于事实的快速摘要，用于专题审核与去重
-        """
-        if not news_list:
-            return ""
-
-        logger.info(f"🤖 生成专题初始摘要: {topic_name} ({len(news_list)} 条新闻)")
-        
-        # 限制输入长度，避免Token溢出
-        input_text = ""
-        # 初始摘要不需要太多新闻，取 Top 10-15 即可
-        for i, item in enumerate(news_list[:15]): 
-            t = (item.get("title") or "").replace("\n", " ")
-            c = (item.get("summary") or item.get("content") or "")[:200].replace("\n", " ")
-            input_text += f"[{i+1}] {t}\n   内容: {c}\n\n"
-        
-        system_prompt = prompt_manager.get_system_prompt("topic_initial_summary")
-        user_prompt = prompt_manager.get_user_prompt("topic_initial_summary", topic_name=topic_name, input_text=input_text)
-        
-        # 使用单独配置的路由，默认 main
-        prefer_backup = self._get_prefer_backup("TOPIC_INITIAL_SUMMARY")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        if res:
-            return res.strip()
-        return ""
-
-    async def generate_topic_overview(self, topic_name: str, news_list: List[Dict[str, str]]) -> str:
-        """
-        输入:
-        - `topic_name`: 专题名称
-        - `news_list`: 新闻列表 [{"title": "...", "content": "..."}, ...]
-
-        输出:
-        - 专题多维度综述（纯文本）
-        
-        作用:
-        - 从“事件背景”、“发展过程”、“各方观点”、“未来展望”等维度对专题进行深度总结
-        """
-        if not news_list:
-            return ""
-            
-        logger.info(f"🤖 生成专题综述: {topic_name} ({len(news_list)} 条新闻)")
-        
-        # 限制输入长度，避免Token溢出
-        # 优先取最新的新闻，和最早的新闻，以覆盖全貌
-        # 假设 news_list 已经包含了一定数量的代表性新闻
-        input_text = ""
-        for i, item in enumerate(news_list[:30]): # 最多取30条作为上下文
-            t = (item.get("title") or "").replace("\n", " ")
-            c = (item.get("summary") or item.get("content") or "")[:200].replace("\n", " ")
-            input_text += f"[{i+1}] {t}\n   摘要: {c}\n\n"
-            
-        system_prompt = prompt_manager.get_system_prompt("topic_overview")
-        
-        user_prompt = prompt_manager.get_user_prompt("topic_overview", topic_name=topic_name, input_text=input_text)
-        
-        prefer_backup = self._get_prefer_backup("TOPIC_OVERVIEW")
-        res = await self._call_llm_with_routes(user_prompt, system_prompt, prefer_backup=prefer_backup)
-        if res:
-            return res.strip()
-        return ""
-
-
-ai_service = AIService() 
+ai_service = AIService()

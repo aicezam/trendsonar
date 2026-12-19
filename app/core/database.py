@@ -16,8 +16,10 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.logger import logger
@@ -57,25 +59,39 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is not None:
         return _engine
-    if not (settings.DATABASE_URL or "").strip():
+
+    current_settings = get_settings()
+    database_url = (current_settings.DATABASE_URL or "").strip()
+    if not database_url:
         raise RuntimeError("未配置 DATABASE_URL，数据库功能不可用")
 
-    _engine = create_async_engine(
-        settings.DATABASE_URL,
-        echo=False,
-        pool_size=20,
-        max_overflow=10,
-    )
+    is_sqlite = database_url.lower().startswith("sqlite")
+    if is_sqlite:
+        _engine = create_async_engine(
+            database_url,
+            echo=False,
+            poolclass=NullPool,
+        )
+    else:
+        _engine = create_async_engine(
+            database_url,
+            echo=False,
+            pool_size=20,
+            max_overflow=10,
+            pool_pre_ping=True,
+            pool_recycle=1800,
+        )
 
-    # 针对 SQLite 启用 WAL 模式以提高并发稳定性
-    if "sqlite" in settings.DATABASE_URL:
+    # 针对 SQLite 启用 WAL、外键约束与更长忙等待时间，降低并发锁冲突
+    if is_sqlite:
         from sqlalchemy import event
-        
+
         @event.listens_for(_engine.sync_engine, "connect")
         def set_sqlite_pragma(dbapi_connection, connection_record):
             cursor = dbapi_connection.cursor()
             try:
-                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=NORMAL")
             except Exception as e:
@@ -131,7 +147,8 @@ async def check_db_connection(verbose: bool = True) -> bool:
     检查数据库连接是否可用
     """
     try:
-        if not (settings.DATABASE_URL or "").strip():
+        current_settings = get_settings()
+        if not (current_settings.DATABASE_URL or "").strip():
             if verbose:
                 logger.warning("⚠️ 未配置 DATABASE_URL")
             return False
@@ -154,12 +171,13 @@ async def dispose_engine() -> None:
     - 无
     
     作用:
-    - 强制释放数据库引擎的连接池，用于释放空闲连接占用
+    - 强制释放数据库引擎的连接池并重置全局引用，避免重建时复用已释放引擎
     """
-    global _engine
+    global _engine, _sessionmaker
     if _engine:
         await _engine.dispose()
-        # logger.info("🔌 数据库连接池已释放")
+        _engine = None
+        _sessionmaker = None
 
 
 async def get_db():
@@ -171,17 +189,19 @@ async def get_db():
     - 依赖注入可用的 `AsyncSession` 生成器
 
     作用:
-    - 为 FastAPI 路由提供数据库会话，并保证请求结束后自动释放
+    - 为 FastAPI 路由提供数据库会话，仅捕获数据库层异常，不拦截业务 `HTTPException`
     """
-    
-    # 移除冗余的连接检查，避免每次请求都进行 SELECT 1 导致性能损耗或锁竞争
-    # if not await check_db_connection(verbose=False):
-    #     raise HTTPException(status_code=503, detail="系统配置错误或数据库连接失败，请检查配置。")
 
     try:
-        async with AsyncSessionLocal() as session:
-            yield session
+        session_factory = get_sessionmaker()
     except Exception as e:
-        import traceback
-        logger.error(f"❌ 数据库会话异常: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=503, detail=f"数据库连接异常: {str(e)}")
+        logger.error(f"❌ 数据库引擎初始化失败: {e}")
+        raise HTTPException(status_code=503, detail="数据库服务暂不可用，请检查系统配置") from e
+
+    async with session_factory() as session:
+        try:
+            yield session
+        except SQLAlchemyError as e:
+            await session.rollback()
+            logger.exception("❌ 数据库会话执行异常")
+            raise HTTPException(status_code=503, detail="数据库服务暂时不可用，请稍后重试") from e

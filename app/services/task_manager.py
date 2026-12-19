@@ -28,12 +28,28 @@ class TaskManager:
     - 使用内存锁避免同类后台任务重复运行，并统一记录开始、结束、异常与进度信息
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_history: int = 200) -> None:
         self._lock = asyncio.Lock()
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        self._running_tasks: set[asyncio.Task[Any]] = set()
+        self._max_history = max(50, int(max_history))
+
+    def _prune_finished_tasks_unlocked(self) -> None:
+        if len(self._tasks) <= self._max_history:
+            return
+        finished = [
+            (name, item.get("finished_at") or datetime.min)
+            for name, item in self._tasks.items()
+            if not item.get("running")
+        ]
+        finished.sort(key=lambda pair: pair[1])
+        excess = len(self._tasks) - self._max_history
+        for name, _ in finished[:excess]:
+            self._tasks.pop(name, None)
 
     def _ensure_task(self, name: str) -> Dict[str, Any]:
         if name not in self._tasks:
+            self._prune_finished_tasks_unlocked()
             self._tasks[name] = {
                 "name": name,
                 "status": "idle",
@@ -91,7 +107,21 @@ class TaskManager:
         try:
             logger.info(f"🚀 后台任务启动: {name}")
             await task_func()
-        except Exception as e:
+        except asyncio.CancelledError:
+            async with self._lock:
+                item = self._ensure_task(name)
+                item.update(
+                    {
+                        "status": "cancelled",
+                        "running": False,
+                        "finished_at": datetime.now(),
+                        "progress": "任务已取消",
+                        "last_error": "任务被取消",
+                    }
+                )
+            logger.warning(f"⏹️ 后台任务已取消: {name}")
+            raise
+        except BaseException as e:
             async with self._lock:
                 item = self._ensure_task(name)
                 item.update(
@@ -104,6 +134,8 @@ class TaskManager:
                     }
                 )
             logger.error(f"❌ 后台任务失败: {name}: {e}\n{traceback.format_exc()}")
+            if not isinstance(e, Exception):
+                raise
             return self._serialize(item)
 
         async with self._lock:
@@ -156,7 +188,21 @@ class TaskManager:
             try:
                 logger.info(f"🚀 后台任务启动: {name}")
                 await task_func()
-            except Exception as e:
+            except asyncio.CancelledError:
+                async with self._lock:
+                    current = self._ensure_task(name)
+                    current.update(
+                        {
+                            "status": "cancelled",
+                            "running": False,
+                            "finished_at": datetime.now(),
+                            "progress": "任务已取消",
+                            "last_error": "任务被取消",
+                        }
+                    )
+                logger.warning(f"⏹️ 后台任务已取消: {name}")
+                raise
+            except BaseException as e:
                 async with self._lock:
                     current = self._ensure_task(name)
                     current.update(
@@ -169,6 +215,8 @@ class TaskManager:
                         }
                     )
                 logger.error(f"❌ 后台任务失败: {name}: {e}\n{traceback.format_exc()}")
+                if not isinstance(e, Exception):
+                    raise
                 return
 
             async with self._lock:
@@ -184,7 +232,9 @@ class TaskManager:
                 )
             logger.info(f"✅ 后台任务完成: {name}")
 
-        asyncio.create_task(runner())
+        task = asyncio.create_task(runner())
+        self._running_tasks.add(task)
+        task.add_done_callback(self._running_tasks.discard)
         return await self.get_status(name)
 
     async def update_progress(self, name: str, progress: str) -> None:

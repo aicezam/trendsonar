@@ -101,6 +101,20 @@ class TtlMemoryCache(Generic[T]):
 
         self._items.pop(key, None)
 
+    def clear(self) -> None:
+        """
+        输入:
+        - 无
+
+        输出:
+        - 无
+
+        作用:
+        - 一次性清空所有缓存条目，供数据批量写入或流水线完成后统一失效缓存。
+        """
+
+        self._items.clear()
+
     def clear_expired(self) -> None:
         """
         输入:

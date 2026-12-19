@@ -33,6 +33,7 @@ _SENSITIVE_JSON_RE = re.compile(
 _AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*)Bearer\s+[^\s,;]+")
 _COOKIE_HEADER_RE = re.compile(r"(?i)(cookie\s*[:=]\s*)(.+)")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{12,})")
+_URI_SECRET_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 _LONG_SECRET_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{32,})\b")
 
 
@@ -50,6 +51,7 @@ def sanitize_log_text(value: Any, max_length: Optional[int] = None) -> str:
     """
 
     text = str(value)
+    text = _URI_SECRET_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", text)
     text = _SENSITIVE_JSON_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", text)
     text = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}Bearer ***", text)
     text = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}***", text)

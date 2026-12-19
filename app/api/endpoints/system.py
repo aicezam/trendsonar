@@ -8,6 +8,7 @@
 - `UpdateConfigPayload`: 配置更新请求体
 """
 
+import asyncio
 import gc
 import json
 import re
@@ -29,17 +30,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import settings, verify_admin_access
 from app.core.database import get_db
 from app.core.exceptions import AIConfigurationError
-from app.core.config import get_missing_config_keys, BASE_DIR
+from app.core.config import get_missing_config_keys, get_settings, BASE_DIR
 from app.core.logger import clear_cached_logs, get_cached_log_text, logger, sanitize_log_text
 from app.models.news import News
-from app.schemas.system import AdminAuth
 from app.services.ai_service import ai_service
-from app.services.admin_service import is_admin_request, load_config_yaml_text, save_config_yaml_text, schedule_restart, verify_admin_password
+from app.services.admin_service import is_admin_request, load_config_yaml_text, save_config_yaml_text, schedule_restart
 from app.services.agent_service import agent_service
 from app.services.agent_tool_service import agent_tool_service
 from app.services.pipeline_service import background_analyze_all, reanalyze_all_categories, run_manual
 from app.services.source_health_service import source_health_service
 from app.services.task_manager import task_manager
+from app.utils.agent_web import ensure_public_web_url
+from app.utils.rate_limit import enforce_rate_limit
 from app.utils.tools import parse_query_time_range
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -158,22 +160,25 @@ async def _build_chat_text_context(db: AsyncSession, query: str, start_date: dat
     return "\n\n".join(lines)
 
 
-@router.post("/admin/reanalyze_all_categories")
-async def api_reanalyze_all_categories(auth: AdminAuth):
+@router.post("/admin/reanalyze_all_categories", dependencies=[Depends(verify_admin_access)])
+async def api_reanalyze_all_categories():
     """
     输入:
-    - `auth`: 管理员鉴权请求体
+    - 无（需管理员会话鉴权）
 
     输出:
-    - 全量重分析任务结果（状态与更新条数）
+    - 后台任务启动状态
 
     作用:
-    - 触发对全量新闻进行重新分析（情感/分类/关键词/实体）
+    - 以后台互斥任务方式触发全量新闻重分析，避免 HTTP 超时与重复并发执行
     """
 
-    if not verify_admin_password(auth.password):
-        raise HTTPException(status_code=403, detail="密码错误")
-    return await reanalyze_all_categories()
+    status = await task_manager.start_background(
+        "reanalyze_all",
+        reanalyze_all_categories,
+        progress="全量分类与情感重分析执行中",
+    )
+    return {"status": "running" if status.get("running") else status.get("status"), "task": status}
 
 
 @router.post("/admin/analyze_all_sentiment", dependencies=[Depends(verify_admin_access)])
@@ -527,6 +532,11 @@ async def api_test_ai_model(payload: TestAIModelPayload, request: Request):
     if missing:
         return {"ok": False, "kind": kind, "message": "缺少配置: " + "、".join(missing)}
 
+    try:
+        await ensure_public_web_url(base_url, respect_allowlist=True)
+    except ValueError as e:
+        return {"ok": False, "kind": kind, "model": model, "message": str(e)}
+
     if kind == "embedding":
         result = await _test_embedding_config(base_url, api_key, model)
     else:
@@ -776,45 +786,43 @@ async def chat_api(
         result = await db.execute(stmt)
         candidates = result.scalars().all()
 
-        all_scored = []
-        high_relevance_count = 0
-        norm_q = float(np.linalg.norm(q_vec))
-        q_dim = len(q_vec)
+        def _score_candidates_sync():
+            scored = []
+            high_rel = 0
+            norm_q = float(np.linalg.norm(q_vec))
+            q_dim = len(q_vec)
+            for item in candidates:
+                if not item.embedding or len(item.embedding) != q_dim:
+                    continue
+                n_vec = np.asarray(item.embedding, dtype=np.float32)
+                sim = 0.0
+                norm_n = float(np.linalg.norm(n_vec))
+                if norm_q > 0 and norm_n > 0:
+                    sim = float(np.dot(q_vec, n_vec) / (norm_q * norm_n))
+                scored.append((sim, item))
+                if sim > 0.65:
+                    high_rel += 1
+            if high_rel >= 1:
+                scored.sort(key=lambda x: x[0], reverse=True)
+                return scored[:50], len(scored)
+            scored.sort(key=lambda x: float(x[1].heat_score or 0.0), reverse=True)
+            return scored[:100], len(scored)
 
-        for n in candidates:
-            if not n.embedding or len(n.embedding) != q_dim:
-                continue
-            n_vec = np.array(n.embedding)
-            sim = 0.0
-            norm_n = np.linalg.norm(n_vec)
-            if norm_q > 0 and norm_n > 0:
-                sim = float(np.dot(q_vec, n_vec) / (norm_q * norm_n))
-
-            all_scored.append((sim, n))
-            if sim > 0.65:
-                high_relevance_count += 1
-
-        if high_relevance_count >= 1:
-            all_scored.sort(key=lambda x: x[0], reverse=True)
-            top_news = all_scored[:50]
-        else:
-            all_scored.sort(key=lambda x: x[1].heat_score, reverse=True)
-            top_news = all_scored[:100]
+        top_news, scored_count = await asyncio.to_thread(_score_candidates_sync)
 
         for i, (score, n) in enumerate(top_news):
             context_text += (
-                f"{i+1}. [{n.title}] (来源:{n.source}, 时间:{n.publish_date}, 热度:{n.heat_score})\n摘要: {n.summary}\n\n"
+                f"{i+1}. [{n.title}] (来源:{n.source}, 时间:{n.publish_date}, 热度:{float(n.heat_score or 0.0):.1f})\n摘要: {n.summary or ''}\n\n"
             )
 
         elapsed_ms = (perf_time.perf_counter() - rag_start) * 1000
         logger.info(
-            f"/api/chat RAG 检索完成: candidates={len(candidates)}, scored={len(all_scored)}, "
+            f"/api/chat RAG 检索完成: candidates={len(candidates)}, scored={scored_count}, "
             f"context={len(top_news)}, elapsed={elapsed_ms:.1f}ms"
         )
 
         # 显式清理 RAG 中间变量，释放内存
-        del candidates, all_scored, top_news
-        gc.collect()
+        del candidates, top_news
     else:
         context_text = await _build_chat_text_context(db, query, start_date, end_date)
 
@@ -836,7 +844,7 @@ async def chat_api(
                     yield "AI 未返回任何内容，请查看后台日志，可能有敏感信息，请切换模型重试"
             except Exception as e:
                 logger.error(f"流式包装器错误: {e}")
-                yield f"Error: {e}"
+                yield "AI 服务暂时不可用，请稍后重试。"
             finally:
                 logger.info(f"流式包装器结束，总块数: {count}")
 
@@ -848,31 +856,37 @@ async def chat_api(
     return {"response": full_response}
 
 
-@router.get("/agent/chat")
+class AgentChatPayload(BaseModel):
+    """智能体对话 POST 请求体，防止 GET CSRF 与 URL 长度/日志泄露。"""
+
+    query: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: Optional[str] = Field(default=None, max_length=128)
+    use_backup: bool = False
+
+
+@router.post("/agent/chat")
 async def agent_chat_api(
+    payload: AgentChatPayload,
     request: Request,
-    query: str,
-    conversation_id: Optional[str] = None,
-    use_backup: bool = False,
 ):
     """
     输入:
-    - `query`: 用户问题
-    - `conversation_id`: 连续对话 ID（可选）
-    - `use_backup`: 是否强制使用备用模型
+    - `payload`: 包含 `query`、`conversation_id`、`use_backup` 的对话请求体
 
     输出:
     - JSONL 流式事件，包括会话 ID、工具调用、工具结果、回答增量和结束事件
 
     作用:
-    - 使用 PydanticAI 智能体自主分解任务并调用 TrendSonar 工具。
+    - 使用 PydanticAI 智能体自主分解任务并调用 TrendSonar 工具；通过 POST 杜绝 GET CSRF 并对访客施加速率限制。
     """
+
+    enforce_rate_limit(request, scope="agent_chat", limit=20, window_seconds=600)
 
     async def event_stream():
         async for event in agent_service.stream_chat(
-            query=query,
-            conversation_id=conversation_id,
-            use_backup=use_backup,
+            query=payload.query,
+            conversation_id=payload.conversation_id,
+            use_backup=payload.use_backup,
             is_admin=is_admin_request(request),
         ):
             yield json.dumps(event, ensure_ascii=False, default=str) + "\n"
@@ -964,13 +978,28 @@ async def api_test_news_source(source: NewsSourcePayload, request: Request):
 
     normalized = _normalize_news_source(source.model_dump())
     key = _source_key(normalized)
+    try:
+        await ensure_public_web_url(normalized.get("address", ""), respect_allowlist=True)
+    except ValueError as e:
+        return {
+            "ok": False,
+            "count": 0,
+            "preview": [],
+            "message": str(e),
+            "health": source_health_service.get_status(key),
+        }
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
-            items = await crawler_service.fetch_and_parse(session, normalized, prefix="测试")
+            items = await crawler_service.fetch_and_parse(
+                session,
+                normalized,
+                prefix="测试",
+                record_health=False,
+            )
         preview = items[:10]
         source_health_service.record_test_result(
             key,
@@ -1023,10 +1052,15 @@ async def api_test_news_source_content(payload: SourceContentTestPayload, reques
     if not target_url:
         raise HTTPException(status_code=400, detail="URL 不能为空")
 
+    try:
+        safe_url = await ensure_public_web_url(target_url, respect_allowlist=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     from app.services.crawler_service import crawler_service
 
     try:
-        content = await crawler_service.crawl_content(target_url)
+        content = await crawler_service.crawl_content(safe_url, enforce_public_url=True)
         cleaned = (content or "").strip()
         return {
             "ok": bool(cleaned),

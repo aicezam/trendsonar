@@ -126,102 +126,12 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         return node;
     }
 
-    class MultiSelect {
-        constructor(container, placeholder, options, selectedValues, onChange) {
-            this.container = typeof container === "string" ? document.getElementById(container) : container;
-            this.placeholder = placeholder;
-            this.options = options || [];
-            this.selected = new Set(selectedValues ? selectedValues.split(",").filter(x => x && x !== "all") : []);
-            this.onChange = onChange;
-            this.render();
-        }
-
-        render() {
-            if (!this.container) return;
-            this.container.innerHTML = "";
-            const trigger = el("div", { class: "ms-trigger" });
-            this.updateTriggerText(trigger);
-            trigger.onclick = (e) => {
-                e.stopPropagation();
-                this.toggleDropdown();
-            };
-            this.container.appendChild(trigger);
-
-            const dropdown = el("div", { class: "ms-dropdown" });
-            this.dropdown = dropdown;
-            if (this.options.length > 8) {
-                const searchBox = el("div", { class: "ms-search" });
-                const input = el("input", { placeholder: "搜索..." });
-                input.onclick = (e) => e.stopPropagation();
-                input.onkeyup = (e) => {
-                    const term = e.target.value.toLowerCase();
-                    dropdown.querySelectorAll(".ms-option").forEach(opt => {
-                        opt.style.display = opt.textContent.toLowerCase().includes(term) ? "flex" : "none";
-                    });
-                };
-                searchBox.appendChild(input);
-                dropdown.appendChild(searchBox);
-            }
-
-            this.options.forEach(opt => {
-                const row = el("div", { class: "ms-option" });
-                const cb = el("input", { type: "checkbox" });
-                cb.checked = this.selected.has(opt.value);
-                const toggle = (checked) => {
-                    if (checked) this.selected.add(opt.value);
-                    else this.selected.delete(opt.value);
-                    cb.checked = this.selected.has(opt.value);
-                    this.updateTriggerText(trigger);
-                    this.onChange(Array.from(this.selected).join(","));
-                };
-                row.onclick = (e) => {
-                    e.stopPropagation();
-                    toggle(!this.selected.has(opt.value));
-                };
-                cb.onclick = (e) => {
-                    e.stopPropagation();
-                    toggle(e.target.checked);
-                };
-                row.appendChild(cb);
-                row.appendChild(document.createTextNode(opt.label));
-                dropdown.appendChild(row);
-            });
-            this.container.appendChild(dropdown);
-        }
-
-        updateTriggerText(trigger) {
-            if (this.selected.size === 0) {
-                trigger.textContent = this.placeholder;
-                trigger.classList.remove("has-value");
-            } else if (this.selected.size === 1) {
-                const val = Array.from(this.selected)[0];
-                const opt = this.options.find(item => item.value === val);
-                trigger.textContent = opt ? opt.label : val;
-                trigger.classList.add("has-value");
-            } else {
-                trigger.textContent = `${this.placeholder} (${this.selected.size})`;
-                trigger.classList.add("has-value");
-            }
-            trigger.title = trigger.textContent;
-        }
-
-        toggleDropdown() {
-            document.querySelectorAll(".ms-dropdown.show").forEach(d => {
-                if (d !== this.dropdown) d.classList.remove("show");
-            });
-            this.dropdown.classList.toggle("show");
-        }
-
-        updateSelected(value) {
-            this.selected = new Set(value ? value.split(",").filter(x => x && x !== "all") : []);
-            this.render();
-        }
-    }
-
     let msRegion, msMobileRegion;
+    let topicsAbortController = null;
+    let topicsRequestSeq = 0;
 
     function isMobile() {
-        return window.innerWidth <= 720;
+        return window.innerWidth <= 768;
     }
 
     function getEffectiveDate() {
@@ -630,7 +540,14 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
     }
 
     async function loadTopics(page = 1) {
-        if (isLoading) return;
+        if (page > 1 && (isLoading || !hasMore)) return;
+        if (page === 1 && topicsAbortController) {
+            topicsAbortController.abort();
+            topicsAbortController = null;
+        }
+        const seq = ++topicsRequestSeq;
+        const controller = new AbortController();
+        topicsAbortController = controller;
         isLoading = true;
 
         const loading = document.getElementById("loading");
@@ -666,9 +583,14 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
                 if (state.filter.startDate) params.append("start_date", state.filter.startDate);
                 if (state.filter.endDate) params.append("end_date", state.filter.endDate);
             }
-            const resp = await fetch(`/api/topics/list?${params.toString()}`, { method: "GET", cache: "no-store" });
+            const resp = await fetch(`/api/topics/list?${params.toString()}`, {
+                method: "GET",
+                cache: "no-store",
+                signal: controller.signal
+            });
             if (!resp.ok) throw new Error("请求失败");
             const data = await resp.json();
+            if (seq !== topicsRequestSeq) return;
             const items = (data && data.items) || [];
 
             if (page === 1) {
@@ -681,7 +603,6 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
                         : "暂无专题。请等待全流程任务运行后自动生成。";
                     empty.classList.remove("is-hidden");
                     hasMore = false;
-                    isLoading = false;
                     return;
                 }
             } else {
@@ -693,20 +614,22 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
             if (items.length < pageSize) {
                 hasMore = false;
                 if (items.length > 0 || page > 1) {
-                     noMoreData.classList.remove("is-hidden");
+                    noMoreData.classList.remove("is-hidden");
                 }
             } else {
                 hasMore = true;
             }
 
+            const frag = document.createDocumentFragment();
             for (const t of items) {
-                list.appendChild(renderTopicCard(t));
+                frag.appendChild(renderTopicCard(t));
             }
+            list.appendChild(frag);
             renderStats(data);
-
             currentPage = page;
-
         } catch (e) {
+            if (e && e.name === "AbortError") return;
+            if (seq !== topicsRequestSeq) return;
             console.error(e);
             if (page === 1) {
                 loading.classList.add("is-hidden");
@@ -714,7 +637,10 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
                 empty.textContent = "加载失败，请稍后重试。";
             }
         } finally {
-            isLoading = false;
+            if (seq === topicsRequestSeq) {
+                isLoading = false;
+                topicsAbortController = null;
+            }
         }
     }
 
@@ -724,12 +650,15 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
     fetchTopicCategories();
     fetchTopicRegions();
 
-    // 滚动到底部时继续加载专题。
-    window.addEventListener('scroll', () => {
+    // 滚动到底部时继续加载专题（防抖处理）。
+    window.addEventListener("scroll", window.TrendSonarUI.debounce(() => {
         if (isLoading || !hasMore) return;
-        if ((window.innerHeight + window.scrollY) >= document.body.offsetHeight - 100) {
+        if ((window.innerHeight + window.scrollY) >= document.body.offsetHeight - 160) {
             loadTopics(currentPage + 1);
         }
+    }, 120), { passive: true });
+    window.addEventListener("pagehide", () => {
+        if (topicsAbortController) topicsAbortController.abort();
     });
 
     loadTopics(1);

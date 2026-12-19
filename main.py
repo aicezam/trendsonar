@@ -43,10 +43,11 @@ from app.services.admin_service import (
     is_admin_request,
     is_secure_cookie_request,
     record_admin_login_failure,
+    revoke_admin_session_token,
     verify_admin_password,
 )
+from app.services.crawler_service import crawler_service
 from app.services.pipeline_service import scheduled_task
-from app.services.topic_service import topic_service
 
 
 
@@ -81,16 +82,36 @@ async def lifespan(app: FastAPI):
         lifespan_logger.warning(f"⚠️  请访问管理后台修改配置：http://localhost:{settings.PORT}/admin")
         lifespan_logger.warning("=" * 60)
         
+    scheduler_task: asyncio.Task | None = None
     if db_initialized:
         # 统一由 pipeline_service 的 scheduled_task 进行调度，避免重复运行
-        # asyncio.create_task(topic_service.scheduled_topic_task())
-        asyncio.create_task(scheduled_task())
+        scheduler_task = asyncio.create_task(scheduled_task())
     else:
         lifespan_logger.warning("⚠️ 由于数据库初始化失败，定时任务已跳过启动。")
     try:
         yield
     finally:
+        if scheduler_task is not None and not scheduler_task.done():
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
+        if hasattr(crawler_service, "close_http_session"):
+            try:
+                await crawler_service.close_http_session()
+            except Exception:
+                pass
         await dispose_engine()
+
+
+def _visible_db_error(request: Request) -> str | None:
+    """仅向已登录管理员展示详细启动错误，访客侧仅返回泛化提示避免泄露连接信息。"""
+    if not DB_INIT_ERROR:
+        return None
+    if is_admin_request(request):
+        return DB_INIT_ERROR
+    return "数据库服务暂不可用，请管理员登录后台检查配置。"
 
 
 configure_logging()
@@ -100,6 +121,17 @@ app = FastAPI(
     lifespan=lifespan,
     debug=settings.DEBUG
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 app.include_router(api_router)
 
@@ -120,7 +152,7 @@ async def page_index(request: Request):
     missing_keys = get_missing_config_keys(settings)
     return templates.TemplateResponse(
         "index.html",
-        {"request": request, "settings": settings, "active_page": "index", "missing_keys": missing_keys, "db_error": DB_INIT_ERROR},
+        {"request": request, "settings": settings, "active_page": "index", "missing_keys": missing_keys, "db_error": _visible_db_error(request)},
     )
 
 
@@ -147,7 +179,7 @@ async def page_report(request: Request):
             "active_page": "report",
             "missing_keys": missing_keys,
             "authed": authed,
-            "db_error": DB_INIT_ERROR,
+            "db_error": _visible_db_error(request),
         },
     )
 
@@ -158,7 +190,7 @@ async def page_topics(request: Request):
     authed = is_admin_request(request)
     return templates.TemplateResponse(
         "topics.html",
-        {"request": request, "settings": settings, "active_page": "topics", "missing_keys": missing_keys, "authed": authed, "db_error": DB_INIT_ERROR},
+        {"request": request, "settings": settings, "active_page": "topics", "missing_keys": missing_keys, "authed": authed, "db_error": _visible_db_error(request)},
     )
 
 
@@ -173,7 +205,7 @@ async def page_topic_detail(topic_id: int, request: Request):
             "active_page": "topics",
             "missing_keys": missing_keys,
             "topic_id": topic_id,
-            "db_error": DB_INIT_ERROR,
+            "db_error": _visible_db_error(request),
         },
     )
 
@@ -199,7 +231,7 @@ async def page_graph(request: Request):
             "settings": settings,
             "active_page": "graph",
             "missing_keys": missing_keys,
-            "db_error": DB_INIT_ERROR,
+            "db_error": _visible_db_error(request),
         },
     )
 
@@ -214,7 +246,7 @@ async def page_admin(request: Request):
     authed = is_admin_request(request)
     return templates.TemplateResponse(
         "admin.html",
-        {"request": request, "settings": settings, "active_page": "admin", "missing_keys": missing_keys, "authed": authed, "db_error": DB_INIT_ERROR},
+        {"request": request, "settings": settings, "active_page": "admin", "missing_keys": missing_keys, "authed": authed, "db_error": _visible_db_error(request)},
     )
 
 
@@ -242,9 +274,11 @@ async def admin_login(payload: AdminLoginPayload, request: Request):
 
 
 @app.post("/admin/logout")
-async def admin_logout():
+async def admin_logout(request: Request):
+    cookie_name = get_admin_cookie_name()
+    revoke_admin_session_token(request.cookies.get(cookie_name))
     resp = JSONResponse(content={"ok": True})
-    resp.delete_cookie(get_admin_cookie_name())
+    resp.delete_cookie(cookie_name)
     return resp
 
 

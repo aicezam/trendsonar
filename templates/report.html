@@ -2,7 +2,7 @@
 {% extends "base.html" %}
 {% block title %}{{ settings.APP_NAME }} - 舆情分析报告{% endblock %}
 {% block head %}
-    <link rel="stylesheet" href="/static/css/pages/report.css?version=v0.1.8.6">
+    <link rel="stylesheet" href="/static/css/pages/report.css?v={{ settings.VERSION }}">
     <script src="/static/echarts.min.js"></script>
     <script src="/static/marked.min.js"></script>
 {% endblock %}
@@ -167,7 +167,7 @@
     </div>
 </div>
 
-<div id="newsDetailModal" class="news-detail-modal" aria-hidden="true">
+<div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="news-detail-panel">
         <div class="news-detail-head">
             <div>
@@ -182,7 +182,7 @@
     </div>
 </div>
 
-<div id="termAnalysisModal" class="term-analysis-modal" aria-hidden="true">
+<div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="term-analysis-panel">
         <div class="term-analysis-head">
             <div>
@@ -207,7 +207,7 @@
 </div>
 
 <!-- 生成配置弹窗 -->
-<div class="modal-overlay" id="settingsModal">
+<div class="modal-overlay" id="settingsModal" role="dialog" aria-modal="true">
     <div class="modal-content">
         <div class="modal-header">
             <div class="modal-title">生成配置</div>
@@ -299,5 +299,8 @@
 {% endblock %}
 {% block scripts %}
 <script id="page-data" type="application/json">{{ {"newsCategories": settings.NEWS_CATEGORIES, "isAdmin": authed} | tojson }}</script>
-<script src="/static/js/pages/report.js?version=v0.1.8.6"></script>
+<script src="/static/js/shared/term-analysis-modal.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/shared/news-detail-modal.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/pages/report-charts.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/pages/report.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

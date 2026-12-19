@@ -1196,7 +1196,8 @@ async def semantic_news_search(
 
     scored_candidates.sort(key=lambda x: x[0], reverse=True)
     if q_vec is not None and scored_candidates and embedding_rerank_limit > 0:
-        rerank_limit = min(len(scored_candidates), max(offset + limit * 3, embedding_rerank_limit))
+        # 固定重排窗口与 offset 解耦，避免翻页时排序漂移出现重复或漏项
+        rerank_limit = min(len(scored_candidates), max(200, embedding_rerank_limit))
         embedding_by_id = await _load_embeddings_for_candidates(db, scored_candidates[:rerank_limit])
         norm_q = float(np.linalg.norm(q_vec))
         q_dim = len(q_vec)
@@ -1204,15 +1205,15 @@ async def semantic_news_search(
         for final_score, item, meta in scored_candidates:
             embedding = embedding_by_id.get(int(item.id))
             if embedding is None or len(embedding) != q_dim or norm_q <= 0:
-                reranked_candidates.append((final_score, item, meta))
+                reranked_candidates.append((final_score * 0.55, item, meta))
                 continue
             n_vec = np.asarray(embedding, dtype=np.float32)
             norm_n = float(np.linalg.norm(n_vec))
             if norm_n <= 0:
-                reranked_candidates.append((final_score, item, meta))
+                reranked_candidates.append((final_score * 0.55, item, meta))
                 continue
-            sim = float(np.dot(q_vec, n_vec) / (norm_q * norm_n))
-            semantic_score = float(meta["text_score"]) + max(0.0, sim)
+            sim = max(0.0, float(np.dot(q_vec, n_vec) / (norm_q * norm_n)))
+            semantic_score = float(meta["text_score"]) * 0.55 + sim * 0.45
             reranked_score = _apply_search_score_modifiers(
                 item,
                 semantic_score,

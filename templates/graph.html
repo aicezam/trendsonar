@@ -2,7 +2,7 @@
 {% extends "base.html" %}
 {% block title %}图谱 - {{ settings.APP_NAME }}{% endblock %}
 {% block head %}
-    <link rel="stylesheet" href="/static/css/pages/graph.css?version=v0.5.1">
+    <link rel="stylesheet" href="/static/css/pages/graph.css?v={{ settings.VERSION }}">
     <script src="/static/graphology.umd.min.js"></script>
     <script src="/static/graphology-library.min.js"></script>
     <script src="/static/sigma.min.js"></script>
@@ -116,7 +116,7 @@
     </section>
 </main>
 
-<div id="newsDetailModal" class="news-detail-modal" aria-hidden="true">
+<div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="news-detail-panel">
         <div class="news-detail-head">
             <div>
@@ -133,6 +133,7 @@
 {% endblock %}
 {% block scripts %}
 <script id="page-data" type="application/json">{{ {"uiDefaults": ui_defaults | default(settings.UI_DEFAULTS, true)} | tojson }}</script>
-<script src="/static/marked.min.js"></script>
-<script src="/static/js/pages/graph.js?version=v0.6.1"></script>
+<script src="/static/marked.min.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/shared/news-detail-modal.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/pages/graph.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

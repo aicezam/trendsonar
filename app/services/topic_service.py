@@ -37,10 +37,10 @@ class TopicService:
 
     @staticmethod
     def _cosine_similarity(a: List[float], b: List[float]) -> float:
-        if not a or not b:
+        if not a or not b or len(a) != len(b):
             return 0.0
-        va = np.array(a, dtype=np.float32)
-        vb = np.array(b, dtype=np.float32)
+        va = np.asarray(a, dtype=np.float32)
+        vb = np.asarray(b, dtype=np.float32)
         na = float(np.linalg.norm(va))
         nb = float(np.linalg.norm(vb))
         if na <= 0 or nb <= 0:
@@ -238,18 +238,25 @@ class TopicService:
         """
 
         async with AsyncSessionLocal() as db:
-            active_topics = (await db.execute(select(Topic).where(Topic.status == "active"))).scalars().all()
+            active_topics = (
+                await db.execute(
+                    select(Topic)
+                    .where(Topic.status == "active")
+                    .order_by(desc(Topic.updated_time), desc(Topic.heat_score))
+                )
+            ).scalars().all()
             used_ids = await self._load_used_news_ids(db, active_only=True)
 
             start_date = datetime.now() - timedelta(days=settings.TOPIC_LOOKBACK_DAYS)
             pool_stmt = (
                 select(News)
+                .options(defer(News.content))
                 .where(News.publish_date >= start_date)
-                .where(News.id.notin_(used_ids) if used_ids else True)
                 .order_by(desc(News.heat_score))
-                .limit(settings.TOPIC_RECALL_POOL_SIZE)
+                .limit(settings.TOPIC_RECALL_POOL_SIZE + min(len(used_ids), 2000))
             )
-            news_pool = (await db.execute(pool_stmt)).scalars().all()
+            raw_pool = (await db.execute(pool_stmt)).scalars().all()
+            news_pool = [n for n in raw_pool if int(n.id) not in used_ids][: settings.TOPIC_RECALL_POOL_SIZE]
             if not news_pool:
                 logger.info("📭 没有待处理的新闻，跳过专题生成")
                 return
@@ -264,7 +271,7 @@ class TopicService:
             pool_vecs = await self._ensure_news_embeddings_batch(db, news_pool)
             active_topic_vecs = await self._ensure_topic_embeddings(db, active_topics)
 
-            candidates = self.discovery.build_candidates(news_pool, pool_vecs, active_topic_vecs)
+            candidates = await asyncio.to_thread(self.discovery.build_candidates, news_pool, pool_vecs, active_topic_vecs)
             keyword_vecs = await self._build_follow_keyword_vecs()
             if keyword_vecs:
                 before_count = len(candidates)
@@ -536,20 +543,20 @@ class TopicService:
         # 执行匹配
         logger.info(f"🔍 [Scan] 正在为专题 '{target_topic.name}' 扫描相关新闻 (Pool: {len(news_pool)})...")
         
-        # 手动/定向扫描时，适当降低向量匹配阈值（0.6 -> 0.38），依靠 AI 二次核验来把关
-        # 这样能召回更多语义相关但向量距离稍远的新闻
-        manual_threshold = 0.20
-        
+        # 手动/定向扫描时适当放宽向量初筛阈值（0.38），并跳过 24h 过滤以覆盖近 3 天历史报道
+        manual_threshold = 0.38
+
         result_topic = await self._match_and_update_topic(
-            db, 
-            target_topic.name, 
-            target_topic.summary or target_topic.name, 
-            target_topic.embedding, 
-            target_topic, 
-            news_pool, 
-            pool_vecs, 
-            exclude_ids, # 传递作为 used_ids，用于内部过滤
-            match_threshold=manual_threshold
+            db,
+            target_topic.name,
+            target_topic.summary or target_topic.name,
+            target_topic.embedding,
+            target_topic,
+            news_pool,
+            pool_vecs,
+            exclude_ids,
+            match_threshold=manual_threshold,
+            skip_24h_filter=True,
         )
         
         if result_topic:
@@ -565,41 +572,44 @@ class TopicService:
         if not topic:
             return None
             
-        # 获取该专题下所有关联的新闻
-        all_items_stmt = (
-            select(TopicTimelineItem)
-            .where(TopicTimelineItem.topic_id == topic_id)
-            .order_by(desc(TopicTimelineItem.event_time))
-            .limit(50)
+        # 优先使用原始新闻素材重生成专题综述，避免基于二次时间轴摘要反复浓缩导致信息衰减
+        overview_materials = await self._build_topic_overview_materials(
+            db,
+            topic_id,
+            [],
+            limit=settings.TOPIC_OVERVIEW_MAX_NEWS,
         )
-        all_items = (await db.execute(all_items_stmt)).scalars().all()
-        
-        overview_materials = []
-        for it in all_items:
-            overview_materials.append({
-                "title": it.news_title,
-                "content": it.content or "" 
-            })
-            
+        if not overview_materials:
+            all_items_stmt = (
+                select(TopicTimelineItem)
+                .where(TopicTimelineItem.topic_id == topic_id)
+                .order_by(desc(TopicTimelineItem.event_time))
+                .limit(50)
+            )
+            all_items = (await db.execute(all_items_stmt)).scalars().all()
+            overview_materials = [
+                {"title": it.news_title, "content": it.content or ""}
+                for it in all_items
+            ]
+
         if not overview_materials:
             return "暂无相关新闻，无法生成综述。"
-            
+
         overview_text = await self.ai.generate_topic_overview(
-            topic.name, 
-            overview_materials
+            topic.name,
+            overview_materials,
         )
-        
+
         if overview_text:
             topic.record = overview_text
-            # 顺便更新 summary
             summary_prompt = prompt_manager.get_user_prompt("topic_overview_summary", overview_text=overview_text[:2000])
-            new_summary = await self.ai.chat_completion(summary_prompt)
+            new_summary = await self.ai.chat_completion(summary_prompt, route_key="TOPIC_OVERVIEW")
             if new_summary:
                 topic.summary = new_summary.replace("```", "").strip()
-            
+
             db.add(topic)
             await db.commit()
-            
+
         return overview_text
 
     async def regenerate_timeline_item_summary_action(
@@ -709,7 +719,8 @@ class TopicService:
         used_ids: Set[int],
         match_threshold: float = settings.TOPIC_MATCH_THRESHOLD,
         initial_summary: Optional[str] = None,
-        confirmed_news_override: Optional[List[News]] = None
+        confirmed_news_override: Optional[List[News]] = None,
+        skip_24h_filter: bool = False,
     ) -> Optional[Topic]:
         """
         核心逻辑：根据专题信息（名称、描述、向量），在 news_pool 中寻找匹配新闻，
@@ -748,9 +759,8 @@ class TopicService:
             # 取前 20 个给 AI 核验
             candidates = candidates[:settings.TOPIC_MATCH_MAX_CANDIDATES]
             
-            # 优化：如果是旧专题更新，过滤掉发布时间超过 24 小时的新闻
-            # 避免将几天前的旧新闻作为“新动态”更新进去
-            if is_duplicate:
+            # 优化：常规旧专题增量更新过滤 24 小时前新闻；手动首次扫描（skip_24h_filter=True）保留近 3 天历史报道
+            if is_duplicate and not skip_24h_filter:
                 cutoff_time = datetime.now() - timedelta(hours=24)
                 original_count = len(candidates)
                 candidates = [c for c in candidates if c[0].publish_date and c[0].publish_date >= cutoff_time]
@@ -762,9 +772,9 @@ class TopicService:
                     logger.info(f"   ⏩ [旧专题] 无近期候选新闻，跳过")
                     return None
             
-            # 如果是新专题，且候选不足，则跳过；如果是合并旧专题，候选不足也无妨（只是本次没更新）
-            if not is_duplicate and len(candidates) <= settings.TOPIC_MIN_NEWS_COUNT:
-                logger.info(f"   ⚠️ [新专题] 初筛候选新闻不足 ({len(candidates)} <= {settings.TOPIC_MIN_NEWS_COUNT} / MaxSim: {max_sim_found:.3f})，跳过")
+            # 修复边界条件：< 而非 <=，避免恰好达到 TOPIC_MIN_NEWS_COUNT 被误杀
+            if not is_duplicate and len(candidates) < settings.TOPIC_MIN_NEWS_COUNT:
+                logger.info(f"   ⚠️ [新专题] 初筛候选新闻不足 ({len(candidates)} < {settings.TOPIC_MIN_NEWS_COUNT} / MaxSim: {max_sim_found:.3f})，跳过")
                 return None
             
             if is_duplicate and not candidates:
@@ -847,8 +857,8 @@ class TopicService:
             
             # 计算展示热度（取新闻最大热度），准入门槛使用上面的总热度
             max_heat = max([float(n.heat_score or 0) for n in confirmed_news]) if confirmed_news else 0
-            # 最早时间
-            start_time = min([n.publish_date for n in confirmed_news if n.publish_date]) if confirmed_news else datetime.now()
+            # 最早时间（避免 publish_date 全为 None 时 min([]) 抛 ValueError）
+            start_time = min((n.publish_date for n in confirmed_news if n.publish_date), default=datetime.now())
 
             new_topic = Topic(
                 name=t_name,
@@ -944,10 +954,10 @@ class TopicService:
                 logger.info(f"   ⚠️ [Rule] AI 生成了 {len(day_events)} 个节点，强制截取前 {max_day_events} 个")
                 day_events = day_events[:max_day_events]
 
-            # 如果 AI 没有生成任何事件（失败或为空），则降级处理：选最重要的 1-2 条作为代表
-            if not day_events:
+            # 仅在 AI 调用/解析失败（返回 None）时降级；若 AI 明确判定全部无关返回 []，则不强行写入无关节点
+            if day_events is None:
                 logger.warning(f"   ⚠️ {d_str} AI 合成事件失败，降级为使用 Top 新闻")
-                # 按热度和发布时间排序，取最有代表性的新闻
+                day_events = []
                 final_news_list.sort(
                     key=lambda x: (float(x.get("heat_score") or 0), x.get("publish_date") or datetime.min),
                     reverse=True,
@@ -957,6 +967,9 @@ class TopicService:
                         "content": n_item["summary"] or n_item["title"],
                         "source_ids": [n_item["id"]]
                     })
+            elif not day_events:
+                logger.info(f"   ⏭️ {d_str} 候选新闻经 AI 判定均与专题无关，跳过写入")
+                continue
 
             # 5. 删除旧节点（如果存在），写入新节点
             if existing_items:
@@ -966,20 +979,26 @@ class TopicService:
 
             # 入库 Timeline Items
             for event in day_events:
+                if not isinstance(event, dict):
+                    continue
                 content = event.get("content")
                 if not content:
                     continue
-                
-                source_ids = event.get("source_ids", [])
-                
-                # 构建 sources 列表
+
+                raw_source_ids = event.get("source_ids", [])
+                source_ids: List[int] = []
+                if isinstance(raw_source_ids, list):
+                    for raw_nid in raw_source_ids:
+                        try:
+                            source_ids.append(int(raw_nid))
+                        except (TypeError, ValueError):
+                            continue
+
                 sources_data = []
-                # 找出对应的 news item info
                 primary_news = None
-                
+
                 for nid in source_ids:
-                    # 在 final_news_list 中查找
-                    found = next((x for x in final_news_list if x["id"] == nid), None)
+                    found = next((x for x in final_news_list if int(x["id"]) == nid), None)
                     if found:
                         sources_data.append({
                             "id": found["id"],
@@ -1031,13 +1050,15 @@ class TopicService:
         should_update_overview = True
         
         if is_duplicate:
-            # 检查新增新闻的重要性
+            has_placeholder_summary = (
+                not (existing_topic_obj.record or "").strip()
+                or "正在扫描相关新闻" in (existing_topic_obj.summary or "")
+            )
             new_news_count = len(confirmed_news)
             max_new_heat = max([float(n.heat_score or 0) for n in confirmed_news]) if confirmed_news else 0
-            
-            # 阈值：如果新增少于 3 条，且最大热度不超过 6.0，则认为变更不显著，不重写综述
-            # (Timeline 已经更新了，用户依然可以看到新动态，只是 Overview 文本不变)
-            if new_news_count < 3 and max_new_heat < 6.0:
+
+            # 若专题尚无综述或仍停留在手动创建占位摘要，则强制生成综述
+            if not has_placeholder_summary and new_news_count < 3 and max_new_heat < 6.0:
                 logger.info(f"   ⏩ [Overview] 新增内容较少 (Count={new_news_count}, MaxHeat={max_new_heat:.1f})，跳过综述重写")
                 should_update_overview = False
         

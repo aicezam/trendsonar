@@ -104,10 +104,12 @@ class TopicDiscoveryService:
         if not features:
             return []
 
+        sim_matrix = self._precompute_similarity_matrix(features)
         union_find = UnionFind(len(features))
         for left_idx in range(len(features)):
             for right_idx in range(left_idx + 1, len(features)):
-                if self._should_merge(features[left_idx], features[right_idx]):
+                precomputed_sim = float(sim_matrix[left_idx, right_idx]) if sim_matrix is not None else None
+                if self._should_merge(features[left_idx], features[right_idx], precomputed_sim=precomputed_sim):
                     union_find.union(left_idx, right_idx)
 
         news_by_id = {int(getattr(news, "id")): news for news in scoped_news}
@@ -222,16 +224,38 @@ class TopicDiscoveryService:
             }
         return evidence
 
-    def _should_merge(self, left: TopicNewsFeature, right: TopicNewsFeature) -> bool:
+    def _precompute_similarity_matrix(self, features: List[TopicNewsFeature]) -> Optional[np.ndarray]:
+        """预计算同维度向量归一化相似度矩阵 `M @ M.T`，把 O(N^2) 逐对 NumPy 转换从数十秒降至毫秒级。"""
+        dims = Counter(len(f.embedding) for f in features if f.embedding)
+        if not dims:
+            return None
+        dominant_dim = dims.most_common(1)[0][0]
+        count = len(features)
+        mat = np.zeros((count, dominant_dim), dtype=np.float32)
+        for idx, feat in enumerate(features):
+            if feat.embedding and len(feat.embedding) == dominant_dim:
+                vec = np.asarray(feat.embedding, dtype=np.float32)
+                norm = float(np.linalg.norm(vec))
+                if norm > 0:
+                    mat[idx] = vec / norm
+        return mat @ mat.T
+
+    def _should_merge(
+        self,
+        left: TopicNewsFeature,
+        right: TopicNewsFeature,
+        *,
+        precomputed_sim: Optional[float] = None,
+    ) -> bool:
         """
         输入:
-        - 两条新闻特征
+        - 两条新闻特征与可选预计算相似度
 
         输出:
         - 是否应合并为同一事件
 
         作用:
-        - 用时间、向量、主体词和动作词共同约束事件边界。
+        - 用时间、向量、主体词和动作词共同约束事件边界，禁止仅凭同国+同类无实体/关键词重合误合并成雪球簇。
         """
 
         if days_between(left.publish_date, right.publish_date) > self.settings.TOPIC_CLUSTER_MAX_DAYS_SPAN:
@@ -242,16 +266,23 @@ class TopicDiscoveryService:
         action_overlap = bool(left.action_terms and right.action_terms and left.action_terms & right.action_terms)
         same_category = bool(left.category and right.category and left.category == right.category)
         same_region = bool(left.region and right.region and left.region == right.region)
-        sim = cosine_similarity(left.embedding, right.embedding)
+        sim = precomputed_sim if precomputed_sim is not None else cosine_similarity(left.embedding, right.embedding)
 
         if sim >= self.settings.TOPIC_CLUSTER_STRONG_SIM_THRESHOLD:
             return self._has_boundary_support(left, right, entity_overlap, keyword_overlap, action_overlap)
 
         if sim >= self.settings.TOPIC_CLUSTER_SIM_THRESHOLD:
+            # 必须至少存在实体或关键词重合，防止同国+同类+单泛动作词导致跨事件雪球合并
+            if entity_overlap < 0.12 and keyword_overlap < 0.15:
+                return False
             support = 0
             if entity_overlap >= 0.2:
                 support += 2
+            elif entity_overlap >= 0.12:
+                support += 1
             if keyword_overlap >= 0.18:
+                support += 2
+            elif keyword_overlap >= 0.15:
                 support += 1
             if action_overlap:
                 support += 1
@@ -273,20 +304,9 @@ class TopicDiscoveryService:
         keyword_overlap: float,
         action_overlap: bool,
     ) -> bool:
-        """
-        输入:
-        - 两条高语义相似新闻及重合度特征
-
-        输出:
-        - 是否有足够实体或动作支撑合并
-
-        作用:
-        - 防止同类泛话题因向量相近被误合并。
-        """
+        """高语义相似新闻仍需具备实体、关键词或动作词支撑，禁止仅靠同分类+同地区放行。"""
 
         if entity_overlap >= 0.12 or keyword_overlap >= 0.22 or action_overlap:
-            return True
-        if left.category and right.category and left.category == right.category and left.region and left.region == right.region:
             return True
         return False
 
@@ -363,8 +383,9 @@ class TopicDiscoveryService:
         vectors = [feature.embedding for feature in features if feature.embedding]
         if not vectors:
             return []
-        length = len(vectors[0])
-        valid_vectors = [vec for vec in vectors if len(vec) == length]
+        dim_counts = Counter(len(vec) for vec in vectors)
+        dominant_len = dim_counts.most_common(1)[0][0]
+        valid_vectors = [vec for vec in vectors if len(vec) == dominant_len]
         if not valid_vectors:
             return []
         centroid = np.asarray(valid_vectors, dtype=np.float32).mean(axis=0)

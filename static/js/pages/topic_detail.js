@@ -1,8 +1,11 @@
 // 本文件承载专题详情页的时间轴、趋势和图表交互逻辑。
+const UI = window.TrendSonarUI;
 const topicDetailPageDataEl = document.getElementById("page-data");
 const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDataEl.textContent || "{}") : {};
     const TOPIC_ID = Number(topicDetailPageData.topicId || 0);
     let currentSort = "desc"; // 默认倒序，最新节点在前
+    let detailAbortController = null;
+    let detailRequestSeq = 0;
     let topicAnalysisSignature = "";
     let chartSource = null;
     let chartSentiment = null;
@@ -132,14 +135,14 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
         btn.textContent = "生成中...";
         try {
             const resp = await fetch(`/api/topics/${TOPIC_ID}/regenerate_overview`, { method: "POST" });
-            if(resp.ok) {
-                // 重新加载页面详情
-                await loadDetail(); 
+            if (resp.ok) {
+                await loadDetail();
                 alert("生成成功");
             } else {
-                alert("生成失败");
+                const errData = await resp.json().catch(() => ({}));
+                alert("生成失败: " + (errData.detail || ("HTTP " + resp.status)));
             }
-        } catch(e) {
+        } catch (e) {
             alert("请求出错: " + e.message);
         } finally {
             btn.disabled = false;
@@ -235,18 +238,26 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
 
             it.sources.forEach((source, index) => {
                 if (index > 0) sourcesContainer.appendChild(document.createTextNode(", "));
-                const a = el("a", {
-                    href: source.url,
-                    target: "_blank",
-                    rel: "noopener noreferrer",
-                    text: source.name || source.title || "来源"
-                });
-                sourcesContainer.appendChild(a);
+                const safeUrl = UI.safeExternalUrl(source.url);
+                const label = source.name || source.title || "来源";
+                if (safeUrl) {
+                    sourcesContainer.appendChild(el("a", {
+                        href: safeUrl,
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        text: label
+                    }));
+                } else {
+                    sourcesContainer.appendChild(el("span", { text: label }));
+                }
             });
             item.appendChild(sourcesContainer);
         } else if (it.source_url) {
-            const a = el("a", { href: it.source_url, target: "_blank", rel: "noopener noreferrer", text: (it.source_name || "来源") });
-            item.appendChild(el("div", { class: "tl-source" }, [a]));
+            const safeUrl = UI.safeExternalUrl(it.source_url);
+            const node = safeUrl
+                ? el("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer", text: (it.source_name || "来源") })
+                : el("span", { text: (it.source_name || "来源") });
+            item.appendChild(el("div", { class: "tl-source" }, [node]));
         }
 
         return item;
@@ -286,18 +297,26 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
         const analysisCard = document.getElementById("analysisCard");
         const sortBtn = document.getElementById("sortBtn");
 
-        if (loading.style.display !== "none") {
-             // 首次加载时保留加载状态。
+        if (detailAbortController) {
+            detailAbortController.abort();
+            detailAbortController = null;
         }
+        const seq = ++detailRequestSeq;
+        const controller = new AbortController();
+        detailAbortController = controller;
 
         try {
-            error.classList.add("hidden"); // 清除之前的错误
-            // 更新按钮文案
+            error.classList.add("hidden");
             sortBtn.textContent = (currentSort === "asc") ? "切换倒序" : "切换正序";
 
-            const resp = await fetch(`/api/topics/${TOPIC_ID}?sort=${currentSort}`, { method: "GET", cache: "no-store" });
+            const resp = await fetch(`/api/topics/${TOPIC_ID}?sort=${currentSort}`, {
+                method: "GET",
+                cache: "no-store",
+                signal: controller.signal
+            });
             if (!resp.ok) throw new Error("请求失败");
             const data = await resp.json();
+            if (seq !== detailRequestSeq) return;
             const topic = data.topic || {};
 
             document.getElementById("topicName").textContent = topic.name || "未命名专题";
@@ -319,7 +338,7 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
             const recordContent = (topic.record || "").trim();
             const recordEl = document.getElementById("record");
             if (recordContent) {
-                recordEl.innerHTML = marked.parse(recordContent);
+                recordEl.innerHTML = UI.renderSafeMarkdown(recordContent);
                 recordEl.classList.remove("text");
                 recordEl.classList.add("markdown-body");
             } else {
@@ -331,57 +350,52 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
             const newsListEl = document.getElementById("newsList");
             newsListEl.innerHTML = "";
             const news = data.news || [];
-            
+
             if (news.length) {
-                // 按来源聚合相关新闻，便于判断来源覆盖。
                 const groups = {};
                 news.forEach(n => {
                     const s = n.source || "未知来源";
                     if (!groups[s]) groups[s] = [];
                     groups[s].push(n);
                 });
-                
-                // 按报道数量降序排列来源。
+
                 const sortedSources = Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length);
-                
+
                 for (const src of sortedSources) {
                     const items = groups[src];
                     const groupCard = el("div", { class: "news-card source-group" });
-                    
-                    // 来源组头部可点击展开。
-                    const header = el("div", { class: "source-header" });
-                    header.addEventListener("click", () => toggleSourceGroup(header));
-                    header.innerHTML = `
+
+                    const groupHeader = el("div", { class: "source-header" });
+                    groupHeader.addEventListener("click", () => toggleSourceGroup(groupHeader));
+                    groupHeader.innerHTML = `
                         <div class="source-title-row">
-                            <span class="source-name">${src}</span>
+                            <span class="source-name">${UI.escapeHtml(src)}</span>
                             <span class="source-count-badge">${items.length}</span>
                         </div>
                         <span class="toggle-icon">▼</span>
                     `;
-                    groupCard.appendChild(header);
-                    
-                    // 来源列表默认收起。
+                    groupCard.appendChild(groupHeader);
+
                     const list = el("div", { class: "source-list hidden" });
                     items.forEach(n => {
                         const itemRow = el("div", { class: "source-item-row" });
-                        
-                        // 新闻标题链接。
-                        const a = el("a", { 
-                            class: "source-link", 
-                            href: n.url || "#", 
-                            target: "_blank", 
-                            text: n.title || "(无标题)" 
-                        });
-                        
-                        // 发布时间。
+                        const safeNewsUrl = UI.safeExternalUrl(n.url);
+                        const titleNode = safeNewsUrl
+                            ? el("a", {
+                                class: "source-link",
+                                href: safeNewsUrl,
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                text: n.title || "(无标题)"
+                            })
+                            : el("span", { class: "source-link", text: n.title || "(无标题)" });
+
                         const timeSpan = el("span", { class: "source-time", text: fmtTime(n.time) });
-                        
-                        itemRow.appendChild(a);
+                        itemRow.appendChild(titleNode);
                         itemRow.appendChild(timeSpan);
                         list.appendChild(itemRow);
                     });
                     groupCard.appendChild(list);
-                    
                     newsListEl.appendChild(groupCard);
                 }
                 newsCard.classList.remove("hidden");
@@ -393,13 +407,17 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
             grid.classList.remove("hidden");
             document.getElementById("trendCard").classList.remove("hidden");
             analysisCard.classList.remove("hidden");
-            loading.style.display = "none"; // 确保加载完成后隐藏loading
+            loading.style.display = "none";
             await loadTopicTrends(false);
             await loadTopicAnalysis(topic, news);
         } catch (e) {
+            if (e && e.name === "AbortError") return;
+            if (seq !== detailRequestSeq) return;
             error.classList.remove("hidden");
             error.textContent = "加载失败，请稍后重试。";
             loading.style.display = "none";
+        } finally {
+            if (seq === detailRequestSeq) detailAbortController = null;
         }
     }
 
@@ -488,15 +506,19 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
     }
 
     function renderCorrelationChart(data) {
-        if (chartCorrelation) chartCorrelation.dispose();
+        if (chartCorrelation) {
+            chartCorrelation.dispose();
+            chartCorrelation = null;
+        }
         const container = document.getElementById("topicChartCorrelation");
-        chartCorrelation = echarts.init(container);
+        if (!container) return;
         const isMobile = isMobileScreen();
         if (!data || !data.nodes || data.nodes.length === 0) {
-            chartCorrelation.clear();
             container.innerHTML = '<div class="analysis-empty">暂无数据</div>';
             return;
         }
+        container.innerHTML = "";
+        chartCorrelation = echarts.init(container);
         const nodes = styleCooccurrenceNodes(data.nodes || []);
         chartCorrelation.setOption({
             tooltip: { trigger: "item" },
@@ -515,15 +537,19 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
     }
 
     function renderFreqTrendChart(data) {
-        if (chartFreqTrend) chartFreqTrend.dispose();
+        if (chartFreqTrend) {
+            chartFreqTrend.dispose();
+            chartFreqTrend = null;
+        }
         const container = document.getElementById("topicChartFreqTrend");
-        chartFreqTrend = echarts.init(container);
+        if (!container) return;
         const isMobile = isMobileScreen();
         if (!data || !data.series) {
-            chartFreqTrend.clear();
             container.innerHTML = '<div class="analysis-empty">暂无数据</div>';
             return;
         }
+        container.innerHTML = "";
+        chartFreqTrend = echarts.init(container);
         chartFreqTrend.setOption({
             color: TS_CHART_COLORS,
             tooltip: { trigger: "axis" },
@@ -536,15 +562,19 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
     }
 
     function renderSentimentTrendChart(data) {
-        if (chartSentimentTrend) chartSentimentTrend.dispose();
+        if (chartSentimentTrend) {
+            chartSentimentTrend.dispose();
+            chartSentimentTrend = null;
+        }
         const container = document.getElementById("topicChartSentimentTrend");
-        chartSentimentTrend = echarts.init(container);
+        if (!container) return;
         const isMobile = isMobileScreen();
         if (!data || !data.series) {
-            chartSentimentTrend.clear();
             container.innerHTML = '<div class="analysis-empty">暂无数据</div>';
             return;
         }
+        container.innerHTML = "";
+        chartSentimentTrend = echarts.init(container);
         chartSentimentTrend.setOption({
             color: TS_CHART_COLORS,
             tooltip: { trigger: "axis" },
@@ -626,13 +656,16 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
     }
 
     function renderTrendLineChart(data, id, current, seriesKey) {
-        const chart = ensureTrendChart(current, id);
+        if (current) current.dispose();
+        const container = document.getElementById(id);
+        if (!container) return null;
         const series = data.series?.[seriesKey] || [];
         if (!series.length) {
-            chart.clear();
-            document.getElementById(id).innerHTML = '<div class="analysis-empty">暂无数据</div>';
-            return chart;
+            container.innerHTML = '<div class="analysis-empty">暂无数据</div>';
+            return null;
         }
+        container.innerHTML = "";
+        const chart = echarts.init(container);
         chart.setOption({
             color: TS_CHART_COLORS,
             tooltip: { trigger: "axis" },
@@ -735,7 +768,20 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
         if (refreshTrendBtn) refreshTrendBtn.addEventListener("click", () => loadTopicTrends(true));
     }
 
-    window.addEventListener("resize", () => {
+    function disposeAllTopicCharts() {
+        [
+            chartSource, chartSentiment, chartCorrelation, chartFreqTrend, chartSentimentTrend,
+            chartTrendHeat, chartTrendSentiment, chartTrendSource, chartTrendKeyword
+        ].forEach((c) => {
+            if (c) {
+                try { c.dispose(); } catch (e) {}
+            }
+        });
+        chartSource = chartSentiment = chartCorrelation = chartFreqTrend = chartSentimentTrend = null;
+        chartTrendHeat = chartTrendSentiment = chartTrendSource = chartTrendKeyword = null;
+    }
+
+    window.addEventListener("resize", UI.debounce(() => {
         if (chartSource) chartSource.resize();
         if (chartSentiment) chartSentiment.resize();
         if (chartCorrelation) chartCorrelation.resize();
@@ -745,6 +791,10 @@ const topicDetailPageData = topicDetailPageDataEl ? JSON.parse(topicDetailPageDa
         if (chartTrendSentiment) chartTrendSentiment.resize();
         if (chartTrendSource) chartTrendSource.resize();
         if (chartTrendKeyword) chartTrendKeyword.resize();
+    }, 180));
+    window.addEventListener("pagehide", () => {
+        if (detailAbortController) detailAbortController.abort();
+        disposeAllTopicCharts();
     });
 
     bindStaticEvents();

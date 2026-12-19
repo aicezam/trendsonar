@@ -35,8 +35,12 @@ class News(Base):
     __tablename__ = "news"
     __table_args__ = (
         Index("ix_news_publish_date_heat_score", "publish_date", "heat_score"),
+        Index("ix_news_heat_score_publish_date", "heat_score", "publish_date"),
         Index("ix_news_category_publish_date", "category", "publish_date"),
         Index("ix_news_source_publish_date", "source", "publish_date"),
+        Index("ix_news_region_publish_date", "region", "publish_date"),
+        Index("ix_news_sentiment_label_publish_date", "sentiment_label", "publish_date"),
+        Index("ix_news_is_ai_summary_publish_date", "is_ai_summary", "publish_date"),
     )
 
     id = Column(Integer, primary_key=True, index=True)

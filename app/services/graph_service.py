@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter, defaultdict
-from copy import deepcopy
 from datetime import datetime, timedelta
 from itertools import combinations
 import hashlib
@@ -823,9 +823,9 @@ class GraphService:
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
-            payload = deepcopy(cached)
-            payload["summary"]["cached"] = True
-            return payload
+            summary = dict(cached.get("summary") or {})
+            summary["cached"] = True
+            return {**cached, "summary": summary}
 
         rows = await self._load_graph_rows(
             db,
@@ -836,8 +836,10 @@ class GraphService:
             source=source,
             sample_limit=GRAPH_MAX_AGGREGATE_NEWS,
             date=normalized_range,
+            sort_by=sort_by,
         )
-        payload = self._aggregate_rows(
+        payload = await asyncio.to_thread(
+            self._aggregate_rows,
             rows,
             node_limit=limit,
             edge_limit=edge_limit,
@@ -910,9 +912,9 @@ class GraphService:
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
-            payload = deepcopy(cached)
-            payload["summary"]["cached"] = True
-            return payload
+            summary = dict(cached.get("summary") or {})
+            summary["cached"] = True
+            return {**cached, "summary": summary}
 
         rows = await self._load_graph_rows(
             db,
@@ -926,7 +928,8 @@ class GraphService:
             sort_by=sort_by,
             term=clean_term,
         )
-        payload = self._aggregate_rows(
+        payload = await asyncio.to_thread(
+            self._aggregate_rows,
             rows,
             node_limit=limit,
             edge_limit=edge_limit,
@@ -990,9 +993,9 @@ class GraphService:
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
-            payload = deepcopy(cached)
-            payload["summary"]["cached"] = True
-            return payload
+            summary = dict(cached.get("summary") or {})
+            summary["cached"] = True
+            return {**cached, "summary": summary}
 
         condition = self._term_condition(clean_term)
         day_expr = func.date(News.publish_date)
@@ -1165,6 +1168,11 @@ class GraphService:
                 "source": source,
             },
         }
+
+
+    def clear_cache(self) -> None:
+        """清空知识图谱进程内缓存，在流水线入库/聚类后调用。"""
+        self._cache.clear()
 
 
 graph_service = GraphService()

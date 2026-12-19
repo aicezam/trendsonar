@@ -14,44 +14,44 @@ from typing import Dict, List, Optional, Tuple
 
 def clean_html_tags(text: str) -> str:
     """
-    深度清洗文本：
-    1. 去除所有 HTML 标签
-    2. 去除 Markdown 图片/链接语法
-    3. 去除 URL 链接
-    4. 去除多余空白
-    只保留纯文本内容。
+    输入:
+    - `text`: 原始 RSS/HTML/Markdown 文本
+
+    输出:
+    - 去除标签、脚本样式、Markdown 链接及裸 URL 后的纯文本
+
+    作用:
+    - 先解码双重转义 HTML 实体再移除标签，防止 `&lt;p&gt;&lt;img ...&gt;` 形式的内容泄露原生 HTML 标签，
+      同时使用更精确的 HTML 标签匹配避免误删数学比较表达式（如 `a < b 且 c > d`）。
     """
     if not text:
         return ""
-    
-    # 0. 预处理：移除脚本和样式内容 (防止残留 js 代码)
-    clean = re.sub(r'<(script|style)[^>]*>.*?</\1>', ' ', text, flags=re.IGNORECASE | re.DOTALL)
-    
-    # 1. 移除 Markdown 图片 ![alt](url) 和 链接 [text](url)
-    # 先去图片
-    clean = re.sub(r'!\[.*?\]\(.*?\)', ' ', clean)
-    # 再去链接（保留链接文本，去掉URL部分）-> [text](url) => text
-    # 注意：这里我们选择去除链接语法保留文本，或者直接把链接部分去掉
-    # 如果要保留文本：
-    clean = re.sub(r'\[([^\]]+)\]\(.*?\)', r'\1', clean)
-    
-    # 2. 移除 HTML 标签
-    clean = re.sub(r'<[^>]+>', ' ', clean)
-    
-    # 3. 移除末尾可能的残缺标签
-    clean = re.sub(r'<[a-zA-Z/][^>]*$', '', clean)
-    
-    # 4. 移除裸露的 URL (http/https 开头)
-    clean = re.sub(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+', '', clean)
 
-    # 5. 解码 HTML 实体 (如 &nbsp; -> space, &lt; -> <)
-    # 由于没引入 html 库，这里做简单的常见实体替换，或者引入 html 模块
     import html
-    clean = html.unescape(clean)
 
-    # 6. 移除多余空白
-    clean = re.sub(r'\s+', ' ', clean).strip()
-    
+    # 1. 先解码可能被双重转义的 HTML 实体（最多两轮）
+    clean = html.unescape(str(text))
+    if "&lt;" in clean or "&gt;" in clean:
+        clean = html.unescape(clean)
+
+    # 2. 移除脚本和样式内容
+    clean = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", clean, flags=re.IGNORECASE | re.DOTALL)
+
+    # 3. 移除 Markdown 图片与链接（支持 URL 内含单层括号如维基百科）
+    clean = re.sub(r"!\[[^\]]*\]\((?:[^()]+|\([^()]*\))*\)", " ", clean)
+    clean = re.sub(r"\[([^\]]+)\]\((?:[^()]+|\([^()]*\))*\)", r"\1", clean)
+
+    # 4. 仅移除合法 HTML 标签和注释，避免误删正文中的 `<` / `>` 比较符
+    clean = re.sub(r"<!--.*?-->", " ", clean, flags=re.DOTALL)
+    clean = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*?)?/?>", " ", clean)
+    clean = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:-]*[^>]*$", "", clean)
+
+    # 5. 移除裸露 URL
+    clean = re.sub(r"https?://[^\s<>\"'\]\)]+", "", clean)
+
+    # 6. 再次解码残留实体并压缩空白
+    clean = html.unescape(clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
     return clean
 
 

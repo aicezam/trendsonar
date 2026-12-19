@@ -1,4 +1,5 @@
-// 本文件承载管理后台的配置、新闻源、提示词与工具管理逻辑。
+// 本文件承载管理后台的系统配置、新闻源健康度、日志查看以及页签/弹窗调度逻辑。
+const UI = window.TrendSonarUI;
 const adminPageDataEl = document.getElementById("page-data");
 const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent || "{}") : {};
     const authed = !!adminPageData.authed;
@@ -8,84 +9,9 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
     let sources = [];
     let sourcePreviewResults = {};
     let sourceContentTestResults = {};
-    let agentToolsData = { builtin_tools: [], custom_tools: [] };
-    let agentToolTestArgs = {};
-    const AGENT_TOOL_EXAMPLES = {
-        searxng: {
-            name: "searxng_search",
-            title: "SearXNG 网页搜索",
-            description: "调用 SearXNG /search 接口检索公开网页结果，适合补充外部资料。需要将 base_url 改成你的 SearXNG 服务地址。",
-            parameters: {
-                q: {
-                    type: "string",
-                    default: "TrendSonar 新闻",
-                    description: "搜索关键词或自然语言问题"
-                },
-                base_url: {
-                    type: "string",
-                    default: "http://127.0.0.1:8080",
-                    description: "SearXNG 服务根地址，不要以斜杠结尾"
-                },
-                language: {
-                    type: "string",
-                    default: "zh-CN",
-                    description: "搜索语言，例如 zh-CN、en"
-                },
-                categories: {
-                    type: "string",
-                    default: "general",
-                    description: "搜索分类，例如 general、news、science"
-                },
-                time_range: {
-                    type: "string",
-                    default: "",
-                    description: "可选时间范围：day、week、month、year；留空不限制"
-                },
-                limit: {
-                    type: "integer",
-                    default: 5,
-                    description: "返回结果数量上限"
-                }
-            },
-            executor: {
-                type: "http",
-                method: "GET",
-                url: "{base_url}/search",
-                query: {
-                    q: "{q}",
-                    format: "json",
-                    language: "{language}",
-                    categories: "{categories}",
-                    time_range: "{time_range}"
-                },
-                result_path: "results",
-                item_fields: ["title", "url", "content", "engine", "publishedDate"],
-                limit: 5,
-                timeout: 20
-            },
-            prompt_hint: [
-                "执行方式：",
-                "- 使用 HTTP GET 请求 {base_url}/search。",
-                "- 查询参数至少包含 q={q}、format=json、language={language}、categories={categories}。",
-                "- 如果 time_range 不为空，附加 time_range={time_range}。",
-                "- 从 JSON 响应的 results 数组取前 limit 条。",
-                "",
-                "返回字段：",
-                "- title：结果标题",
-                "- url：结果链接",
-                "- content：摘要文本",
-                "- engine：来源搜索引擎",
-                "- publishedDate：发布时间（如果有）",
-                "",
-                "使用规则：",
-                "- 只依据返回结果回答，不要把搜索结果当成已核实新闻。",
-                "- 引用外部网页时保留 url。",
-                "- 如果 SearXNG 不可用或结果为空，说明没有查到。"
-            ].join("\n")
-        }
-    };
     let logsTimer = null;
     let activeTab = "config";
+    let adminToolsCtrl = null;
 
     // 日志懒加载状态。
     let fullLogLines = [];
@@ -314,7 +240,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         CRAWLER_PAGE_TIMEOUT_MS: 60000,
         CRAWLER_RETRY_ATTEMPTS: 2,
         CRAWLER_RETRY_DELAY_SECONDS: 8,
-        AI_USER_AGENT: "TrendSonar/0.2.8",
+        AI_USER_AGENT: "TrendSonar/0.2.9",
         NEWS_CATEGORY_DESCRIPTIONS: {},
         "UI_DEFAULTS.INDEX.TIME_RANGE": "today",
         "UI_DEFAULTS.INDEX.SORT_BY": "heat",
@@ -352,7 +278,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         BACKUP_AI_API_KEY: "备用大模型 API Key。可与主力模型相同，也可使用另一个服务商。",
         BACKUP_AI_MODEL: "备用模型名称。适合放成本低或稳定性高的模型。示例：deepseek-chat。",
         BACKUP_AI_CONCURRENCY: "备用模型最大并发请求数。建议根据备用服务商限流设置，通常 3-10。",
-        AI_USER_AGENT: "调用主模型、备用模型和 Embedding 服务时使用的 User-Agent。留空则使用客户端默认值，示例：TrendSonar/0.2.8。",
+        AI_USER_AGENT: "调用主模型、备用模型和 Embedding 服务时使用的 User-Agent。留空则使用客户端默认值，示例：TrendSonar/0.2.9。",
         SCHEDULE_INTERVAL_MINUTES: "自动抓取和分析任务间隔，单位分钟。示例：120 表示每 2 小时执行一次。",
         AUTO_SUMMARY_TOP_N: "每轮自动为热度最高的多少条新闻生成摘要。示例：30。",
         AUTO_ANALYSIS_TOP_N: "每轮自动深度分析的新闻数量上限。示例：500，数据量大时可调低。",
@@ -674,24 +600,31 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
 
     async function doLogin() {
         const pwdEl = document.getElementById("adminPassword");
+        const loginBtn = document.getElementById("adminLoginBtn");
         const statusEl = document.getElementById("adminLoginStatus");
         const password = (pwdEl?.value || "").trim();
         if (!password) {
             setStatus(statusEl, "请输入密码", "error");
             return;
         }
-        setStatus(statusEl, "登录中...", "");
-        const resp = await fetch("/admin/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password })
-        });
-        if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            setStatus(statusEl, data.message || "登录失败", "error");
-            return;
-        }
-        location.reload();
+        return UI.withBusyButton(loginBtn, async () => {
+            setStatus(statusEl, "登录中...", "");
+            try {
+                const resp = await fetch("/admin/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ password })
+                });
+                if (!resp.ok) {
+                    const data = await resp.json().catch(() => ({}));
+                    setStatus(statusEl, data.message || data.detail || "登录失败", "error");
+                    return;
+                }
+                location.reload();
+            } catch (e) {
+                setStatus(statusEl, "登录请求失败: " + (e && e.message ? e.message : e), "error");
+            }
+        }, "登录中...");
     }
 
     async function loadConfig() {
@@ -920,16 +853,21 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         if (!preview.length) {
             listEl.innerHTML = '<div class="source-empty">暂无可展示的提取结果。</div>';
         } else {
-            listEl.innerHTML = preview.map((item, idx) => `
+            listEl.innerHTML = preview.map((item, idx) => {
+                const safeItemUrl = UI.safeExternalUrl(item.url);
+                const urlHtml = safeItemUrl
+                    ? `<a href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeItemUrl)}</a>`
+                    : `<span class="source-invalid-url">${escapeHtml(item.url || "无有效链接")}</span>`;
+                return `
                 <div class="source-modal-item">
                     <div class="source-modal-index">#${idx + 1}</div>
                     <div class="source-modal-title">${escapeHtml(item.title || "无标题")}</div>
-                    <a href="${escapeHtml(item.url || "#")}" target="_blank" rel="noopener">${escapeHtml(item.url || "")}</a>
+                    ${urlHtml}
                     <div class="source-modal-field"><strong>来源：</strong>${escapeHtml(item.source || source.name || "")}</div>
                     <div class="source-modal-field"><strong>发布时间：</strong>${escapeHtml(item.publish_date || item.time || "")}</div>
                     <div class="source-modal-summary-text">${escapeHtml(item.summary || "无摘要")}</div>
                     <div class="source-modal-actions">
-                        <button class="admin-btn" data-action="test-source-content" data-source-index="${index}" data-preview-index="${idx}">测试正文抓取</button>
+                        <button class="admin-btn" type="button" data-action="test-source-content" data-source-index="${index}" data-preview-index="${idx}">测试正文抓取</button>
                     </div>
                     ${(() => {
                         const contentTest = sourceContentTestResults[`${index}-${idx}`];
@@ -946,30 +884,45 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
                         `;
                     })()}
                 </div>
-            `).join("");
+            `;
+            }).join("");
         }
         modal.classList.remove("is-hidden");
     }
 
-    async function testSource(index) {
-        const source = normalizeSourceForSave(sources[index] || {});
+    async function testSource(index, triggerBtn) {
+        const targetRef = sources[index];
+        const source = normalizeSourceForSave(targetRef || {});
         const statusEl = document.getElementById("sourceTestStatus" + index);
         if (!source.name || !source.address) {
             if (statusEl) statusEl.textContent = "名称和地址不能为空";
             return;
         }
-        if (statusEl) statusEl.textContent = "测试中...";
-        const resp = await fetch("/api/admin/news_sources/test", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(source)
-        });
-        const data = await resp.json().catch(() => ({}));
-        sources[index].health = data.health || sources[index].health || {};
-        sourcePreviewResults[index] = data;
-        if (statusEl) statusEl.textContent = (data.ok ? "测试成功" : "测试失败") + "，提取 " + (data.count || 0) + " 条";
-        renderSources();
-        openSourcePreviewModal(index);
+        return UI.withBusyButton(triggerBtn, async () => {
+            if (statusEl) statusEl.textContent = "测试中...";
+            try {
+                const resp = await fetch("/api/admin/news_sources/test", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(source)
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    throw new Error(data.detail || ("HTTP " + resp.status));
+                }
+                const currentIdx = sources.findIndex((item) => item === targetRef || (item.address === source.address && item.name === source.name));
+                const effectiveIdx = currentIdx >= 0 ? currentIdx : index;
+                if (sources[effectiveIdx]) {
+                    sources[effectiveIdx].health = data.health || sources[effectiveIdx].health || {};
+                }
+                sourcePreviewResults[effectiveIdx] = data;
+                if (statusEl) statusEl.textContent = (data.ok ? "测试成功" : "测试失败") + "，提取 " + (data.count || 0) + " 条";
+                renderSources();
+                openSourcePreviewModal(effectiveIdx);
+            } catch (err) {
+                if (statusEl) statusEl.textContent = "测试失败: " + (err && err.message ? err.message : err);
+            }
+        }, "测试中...");
     }
 
     function renderSources() {
@@ -1047,8 +1000,8 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
     }
 
     async function saveConfig() {
+        const saveBtn = document.getElementById("saveConfigBtn");
         const statusEl = document.getElementById("adminStatus");
-        setStatus(statusEl, "保存中...", "");
         const advancedWrap = document.getElementById("advancedConfigWrap");
         const configText = advancedWrap && !advancedWrap.classList.contains("is-hidden") ? getEditorValue() : syncAdvancedConfigFromForm();
         try {
@@ -1057,19 +1010,26 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
             setStatus(statusEl, "配置格式错误: " + e.message, "error");
             return;
         }
-        const resp = await fetch("/api/admin/config", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ yaml_text: configText })
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-            setStatus(statusEl, data.detail || "保存失败", "error");
-            return;
-        }
-        setStatus(statusEl, "保存成功，服务即将重启（请等待 2-5 秒后刷新）。", "ok");
-        setAppNameFromConfig();
-        waitForRestartAndReload();
+        return UI.withBusyButton(saveBtn, async () => {
+            setStatus(statusEl, "保存中...", "");
+            try {
+                const resp = await fetch("/api/admin/config", {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ yaml_text: configText })
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    setStatus(statusEl, data.detail || "保存失败", "error");
+                    return;
+                }
+                setStatus(statusEl, "保存成功，服务即将重启（请等待 2-5 秒后刷新）。", "ok");
+                setAppNameFromConfig();
+                waitForRestartAndReload();
+            } catch (e) {
+                setStatus(statusEl, "保存请求失败: " + (e && e.message ? e.message : e), "error");
+            }
+        }, "保存中...");
     }
 
     async function saveSources(showStatus = true) {
@@ -1242,18 +1202,42 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
 
     async function clearLogs() {
         if (getSelectedLogSource() !== "realtime") return;
-        const resp = await fetch("/api/admin/logs", { method: "DELETE" });
-        if (!resp.ok) return;
-        fullLogLines = [];
-        renderedLimit = LOG_PAGE_SIZE;
-        await fetchRealtimeLogs();
+        const btn = document.getElementById("clearLogsBtn");
+        return UI.withBusyButton(btn, async () => {
+            try {
+                const resp = await fetch("/api/admin/logs", { method: "DELETE" });
+                if (!resp.ok) return;
+                fullLogLines = [];
+                renderedLimit = LOG_PAGE_SIZE;
+                await fetchRealtimeLogs();
+            } catch (e) {
+                setStatus(document.getElementById("adminStatus"), "清空日志失败", "error");
+            }
+        }, "清空中...");
+    }
+
+    function stopLogsPolling() {
+        if (logsTimer) {
+            clearInterval(logsTimer);
+            logsTimer = null;
+        }
     }
 
     function setTab(tab) {
+        const validTabs = ["config", "sources", "prompts", "tools", "logs"];
+        const targetTab = validTabs.includes(tab) ? tab : "config";
         const statusEl = document.getElementById("adminStatus");
         if (statusEl) setStatus(statusEl, "", "");
 
-        activeTab = tab;
+        activeTab = targetTab;
+        try {
+            const params = new URLSearchParams(window.location.search);
+            if (targetTab === "config") params.delete("tab");
+            else params.set("tab", targetTab);
+            const qs = params.toString();
+            window.history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : ""));
+        } catch (e) {}
+
         const tabConfigBtn = document.getElementById("tabConfigBtn");
         const tabSourcesBtn = document.getElementById("tabSourcesBtn");
         const tabLogsBtn = document.getElementById("tabLogsBtn");
@@ -1266,45 +1250,44 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         const panelPrompts = document.getElementById("panelPrompts");
         const panelTools = document.getElementById("panelTools");
 
-        if (tabConfigBtn) tabConfigBtn.classList.toggle("active", tab === "config");
-        if (tabSourcesBtn) tabSourcesBtn.classList.toggle("active", tab === "sources");
-        if (tabLogsBtn) tabLogsBtn.classList.toggle("active", tab === "logs");
-        if (tabPromptsBtn) tabPromptsBtn.classList.toggle("active", tab === "prompts");
-        if (tabToolsBtn) tabToolsBtn.classList.toggle("active", tab === "tools");
+        if (tabConfigBtn) tabConfigBtn.classList.toggle("active", targetTab === "config");
+        if (tabSourcesBtn) tabSourcesBtn.classList.toggle("active", targetTab === "sources");
+        if (tabLogsBtn) tabLogsBtn.classList.toggle("active", targetTab === "logs");
+        if (tabPromptsBtn) tabPromptsBtn.classList.toggle("active", targetTab === "prompts");
+        if (tabToolsBtn) tabToolsBtn.classList.toggle("active", targetTab === "tools");
 
-        if (panelConfig) panelConfig.classList.toggle("active", tab === "config");
-        if (panelSources) panelSources.classList.toggle("active", tab === "sources");
-        if (panelLogs) panelLogs.classList.toggle("active", tab === "logs");
-        if (panelPrompts) panelPrompts.classList.toggle("active", tab === "prompts");
-        if (panelTools) panelTools.classList.toggle("active", tab === "tools");
+        if (panelConfig) panelConfig.classList.toggle("active", targetTab === "config");
+        if (panelSources) panelSources.classList.toggle("active", targetTab === "sources");
+        if (panelLogs) panelLogs.classList.toggle("active", targetTab === "logs");
+        if (panelPrompts) panelPrompts.classList.toggle("active", targetTab === "prompts");
+        if (panelTools) panelTools.classList.toggle("active", targetTab === "tools");
 
-        if (logsTimer) {
-            clearInterval(logsTimer);
-            logsTimer = null;
-        }
+        stopLogsPolling();
 
-        if (tab === "logs") {
+        if (targetTab === "logs") {
             renderedLimit = LOG_PAGE_SIZE;
             fullLogLines = [];
             refreshLogFiles(false).then(async () => {
+                if (activeTab !== "logs") return;
                 const source = getSelectedLogSource();
                 if (source === "realtime") {
                     await fetchRealtimeLogs();
-                    logsTimer = setInterval(fetchRealtimeLogs, 1500);
+                    if (activeTab === "logs" && getSelectedLogSource() === "realtime") {
+                        stopLogsPolling();
+                        logsTimer = setInterval(fetchRealtimeLogs, 1500);
+                    }
                 } else {
                     await fetchLogFile(source);
                 }
             });
-        } else if (tab === "prompts") {
-            loadPrompts();
-        } else if (tab === "tools") {
-            loadAgentTools();
-        } else if (tab === "sources") {
-             loadSources();
-             // 延迟重算高度，等待面板 DOM 完成切换。
-             setTimeout(resizeEditors, 10);
+        } else if (targetTab === "prompts") {
+            adminToolsCtrl?.loadPrompts();
+        } else if (targetTab === "tools") {
+            adminToolsCtrl?.loadAgentTools();
+        } else if (targetTab === "sources") {
+            loadSources();
+            setTimeout(resizeEditors, 10);
         } else {
-            // 配置页通常已经加载，只需要重算编辑器高度。
             setTimeout(resizeEditors, 10);
         }
     }
@@ -1314,373 +1297,21 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         location.reload();
     }
 
-    // --- 提示词管理 ---
-    let allPrompts = {};
-    let activePromptGroup = "全部";
-
-    async function loadPrompts() {
-        const statusEl = document.getElementById("adminStatus");
-        setStatus(statusEl, "加载提示词中...", "");
-
-        const resp = await fetch("/api/system/prompts", { method: "GET" });
-        if (!resp.ok) {
-            setStatus(statusEl, "加载提示词失败", "error");
-            return;
-        }
-
-        const data = await resp.json();
-        allPrompts = data;
-        renderPromptGroups();
-        renderPrompts();
-        setStatus(statusEl, "提示词加载完成", "ok");
-    }
-
-    function renderPromptGroups() {
-        const groups = new Set(["全部"]);
-        Object.values(allPrompts).forEach(p => {
-            if (p.group) groups.add(p.group);
-            else groups.add("未分类");
-        });
-
-        const container = document.getElementById("promptsGroups");
-        if (!container) return;
-        container.innerHTML = "";
-
-        const sortedGroups = Array.from(groups).sort((a, b) => {
-             if (a === "全部") return -1;
-             if (b === "全部") return 1;
-             return a.localeCompare(b);
-        });
-
-        sortedGroups.forEach(g => {
-            const btn = document.createElement("div");
-            btn.className = "admin-subtab" + (g === activePromptGroup ? " active" : "");
-            btn.textContent = g;
-            btn.onclick = () => {
-                activePromptGroup = g;
-                renderPromptGroups(); // 重新渲染以更新当前分组样式。
-                renderPrompts();
-            };
-            container.appendChild(btn);
-        });
-    }
-
-    function renderPrompts() {
-        const grid = document.getElementById("promptsGrid");
-        if (!grid) return;
-        grid.innerHTML = "";
-
-        // 按键名排序，保持管理视图稳定。
-        const keys = Object.keys(allPrompts).sort();
-
-        keys.forEach(key => {
-            const item = allPrompts[key];
-            const itemGroup = item.group || "未分类";
-
-            if (activePromptGroup !== "全部" && itemGroup !== activePromptGroup) {
-                return;
+    function closeTopAdminModal() {
+        const modalChecks = [
+            { id: "agentToolModal", close: () => adminToolsCtrl?.closeAgentToolModal() },
+            { id: "sourcePreviewModal", close: closeSourcePreviewModal },
+            { id: "sourceFormModal", close: closeSourceFormModal },
+            { id: "promptModal", close: () => adminToolsCtrl?.closePromptModal() }
+        ];
+        for (const item of modalChecks) {
+            const el = document.getElementById(item.id);
+            if (el && !el.classList.contains("is-hidden")) {
+                item.close();
+                return true;
             }
-
-            const card = document.createElement("div");
-            card.className = "prompt-card";
-            card.innerHTML = `
-                <h4>${item.title || key} <span class="prompt-key">(${key})</span></h4>
-                <div class="prompt-group-name">${item.group || "未分类"}</div>
-                <p>${item.description || "暂无描述"}</p>
-                <div class="prompt-actions">
-                    <button class="admin-btn small" data-action="edit-prompt" data-prompt-key="${escapeHtml(key)}">编辑</button>
-                </div>
-            `;
-            grid.appendChild(card);
-        });
-    }
-
-    function editPrompt(key) {
-        const item = allPrompts[key];
-        if (!item) return;
-
-        document.getElementById("editPromptKey").value = key;
-        document.getElementById("editPromptTitle").value = item.title || "";
-        document.getElementById("editPromptDesc").textContent = item.description || "";
-        document.getElementById("editPromptSystem").value = item.system_prompt || "";
-        document.getElementById("editPromptUser").value = item.user_prompt || "";
-
-        document.getElementById("modalTitle").textContent = "编辑提示词 - " + (item.title || key);
-        document.getElementById("promptModal").classList.remove("is-hidden");
-    }
-
-    function closePromptModal() {
-        document.getElementById("promptModal").classList.add("is-hidden");
-    }
-
-    async function savePrompt() {
-        const key = document.getElementById("editPromptKey").value;
-        const systemPrompt = document.getElementById("editPromptSystem").value;
-        const userPrompt = document.getElementById("editPromptUser").value;
-
-        if (!key) return;
-
-        const statusEl = document.getElementById("adminStatus");
-        setStatus(statusEl, "保存提示词中...", "");
-
-        const payload = {
-            system_prompt: systemPrompt,
-            user_prompt: userPrompt
-        };
-
-        const resp = await fetch(`/api/system/prompts/${key}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-        });
-
-        if (!resp.ok) {
-            const err = await resp.json().catch(() => ({}));
-            setStatus(statusEl, err.detail || "保存失败", "error");
-            alert("保存失败: " + (err.detail || "未知错误"));
-            return;
         }
-
-        const resData = await resp.json();
-        // 更新本地缓存，避免保存后重新请求。
-        if (resData.data) {
-            allPrompts[key] = resData.data;
-        }
-
-        closePromptModal();
-        setStatus(statusEl, "提示词保存成功", "ok");
-    }
-
-    // --- 智能体工具管理 ---
-    async function loadAgentTools() {
-        const statusEl = document.getElementById("adminStatus");
-        setStatus(statusEl, "加载工具中...", "");
-        const resp = await fetch("/api/admin/agent_tools", { method: "GET", cache: "no-store" });
-        if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            setStatus(statusEl, data.detail || "工具加载失败", "error");
-            return;
-        }
-        agentToolsData = await resp.json();
-        renderAgentTools();
-        setStatus(statusEl, "工具加载完成，共 " + (agentToolsData.total || 0) + " 个。", "ok");
-    }
-
-    function getAllAgentTools() {
-        const builtin = Array.isArray(agentToolsData.builtin_tools) ? agentToolsData.builtin_tools : [];
-        const custom = Array.isArray(agentToolsData.custom_tools) ? agentToolsData.custom_tools : [];
-        return builtin.concat(custom);
-    }
-
-    function renderAgentTools() {
-        const grid = document.getElementById("agentToolsGrid");
-        if (!grid) return;
-        const tools = getAllAgentTools();
-        if (!tools.length) {
-            grid.innerHTML = '<div class="source-empty">暂无工具配置。</div>';
-            return;
-        }
-        grid.innerHTML = tools.map((tool) => renderAgentToolCard(tool)).join("");
-    }
-
-    function renderAgentToolCard(tool) {
-        const name = String(tool.name || "");
-        const safeName = escapeHtml(name);
-        const params = tool.parameters && typeof tool.parameters === "object" ? tool.parameters : {};
-        const paramText = Object.keys(params).length ? Object.keys(params).join("、") : "无参数";
-        const kind = tool.kind === "custom" ? "自定义" : "内置";
-        const safeToTest = tool.safe_to_test !== false;
-        const executor = tool.executor && typeof tool.executor === "object" ? tool.executor : {};
-        const executorText = tool.kind === "custom"
-            ? `执行器：${executor.type ? escapeHtml(String(executor.type).toUpperCase()) : "未配置"}`
-            : "";
-        return `
-            <div class="prompt-card tool-card">
-                <h4>${escapeHtml(tool.title || name)} <span class="prompt-key">(${safeName})</span></h4>
-                <div class="prompt-group-name">${kind}工具 · ${tool.enabled === false ? "停用" : "启用"}</div>
-                <p>${escapeHtml(tool.description || "暂无描述")}</p>
-                <div class="tool-param-line">参数：${escapeHtml(paramText)}</div>
-                ${executorText ? `<div class="tool-param-line">${executorText}</div>` : ""}
-                <div class="prompt-actions">
-                    <button class="admin-btn small" data-action="open-agent-tool-test" data-tool-name="${safeName}">${safeToTest ? "测试" : "查看"}</button>
-                    ${tool.kind === "custom" ? `<button class="admin-btn small" data-action="open-agent-tool-modal" data-tool-name="${safeName}">编辑</button><button class="admin-btn danger small" data-action="delete-agent-tool" data-tool-name="${safeName}">删除</button>` : ""}
-                </div>
-            </div>
-        `;
-    }
-
-    function getAgentToolByName(name) {
-        return getAllAgentTools().find((item) => item.name === name);
-    }
-
-    function buildDefaultToolArgs(tool) {
-        const args = {};
-        const params = tool && tool.parameters && typeof tool.parameters === "object" ? tool.parameters : {};
-        Object.entries(params).forEach(([key, meta]) => {
-            if (meta && typeof meta === "object" && "default" in meta) args[key] = meta.default;
-        });
-        if (tool?.name === "search_news" && !args.q) args.q = "热点";
-        if (tool?.name === "get_news_detail" && !args.news_id) args.news_id = 1;
-        if (tool?.name === "get_topic_detail" && !args.topic_id) args.topic_id = 1;
-        if (tool?.name === "get_term_analysis" && !args.term) args.term = "中国";
-        if (tool?.name === "web_search" && !args.q) args.q = "TrendSonar 新闻";
-        if (tool?.name === "web_crawl_page" && !args.url) args.url = "https://example.com";
-        if (tool?.name === "generate_news_image") {
-            if (!args.title) args.title = "TrendSonar 新闻图片";
-            if (!args.body) args.body = "这里是一段用于测试图片生成工具的新闻摘要。";
-        }
-        return args;
-    }
-
-    function openAgentToolTest(name) {
-        const tool = getAgentToolByName(name);
-        const output = document.getElementById("agentToolTestOutput");
-        if (!tool || !output) return;
-        const args = agentToolTestArgs[name] || buildDefaultToolArgs(tool);
-        agentToolTestArgs[name] = args;
-        output.classList.remove("is-hidden");
-        output.innerHTML = `
-            <div class="tool-test-head">
-                <strong>${escapeHtml(tool.title || name)}</strong>
-                <span>${escapeHtml(name)}</span>
-            </div>
-            <textarea id="agentToolTestArgs" class="admin-textarea" rows="8">${escapeHtml(JSON.stringify(args, null, 2))}</textarea>
-            <div class="tool-test-actions">
-                <button class="admin-btn primary" data-action="run-agent-tool-test" data-tool-name="${escapeHtml(name)}">${tool.safe_to_test === false ? "查看限制" : "运行测试"}</button>
-            </div>
-            <pre id="agentToolTestResult" class="tool-test-result"></pre>
-        `;
-        output.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-
-    async function runAgentToolTest(name) {
-        const resultEl = document.getElementById("agentToolTestResult");
-        const argsEl = document.getElementById("agentToolTestArgs");
-        if (!resultEl || !argsEl) return;
-        let args = {};
-        try {
-            args = JSON.parse(argsEl.value || "{}");
-        } catch (e) {
-            resultEl.textContent = "参数不是合法 JSON: " + e.message;
-            return;
-        }
-        agentToolTestArgs[name] = args;
-        resultEl.textContent = "测试中...";
-        const resp = await fetch("/api/admin/agent_tools/test", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name, args })
-        });
-        const data = await resp.json().catch(() => ({}));
-        resultEl.textContent = JSON.stringify(data, null, 2);
-    }
-
-    function openAgentToolModal(name = "") {
-        const tool = name ? getAgentToolByName(name) : null;
-        document.getElementById("agentToolModalTitle").textContent = tool ? "编辑工具" : "新增工具";
-        document.getElementById("agentToolName").value = tool?.name || "";
-        document.getElementById("agentToolName").readOnly = !!tool;
-        document.getElementById("agentToolTitle").value = tool?.title || "";
-        document.getElementById("agentToolDescription").value = tool?.description || "";
-        document.getElementById("agentToolParameters").value = JSON.stringify(tool?.parameters || {}, null, 2);
-        document.getElementById("agentToolExecutor").value = JSON.stringify(tool?.executor || {}, null, 2);
-        document.getElementById("agentToolPromptHint").value = tool?.prompt_hint || "";
-        document.getElementById("agentToolEnabled").checked = tool?.enabled !== false;
-        updateAgentToolExamplePanel(!tool);
-        document.getElementById("agentToolModal").classList.remove("is-hidden");
-    }
-
-    function updateAgentToolExamplePanel(visible) {
-        const panel = document.getElementById("agentToolExamplePanel");
-        const code = document.getElementById("agentToolExampleCode");
-        if (!panel || !code) return;
-        panel.classList.toggle("is-hidden", !visible);
-        code.textContent = JSON.stringify({
-            ...AGENT_TOOL_EXAMPLES.searxng,
-            enabled: true
-        }, null, 2);
-    }
-
-    function fillAgentToolExample(key) {
-        const example = AGENT_TOOL_EXAMPLES[key];
-        if (!example) return;
-        document.getElementById("agentToolName").value = example.name;
-        document.getElementById("agentToolTitle").value = example.title;
-        document.getElementById("agentToolDescription").value = example.description;
-        document.getElementById("agentToolParameters").value = JSON.stringify(example.parameters, null, 2);
-        document.getElementById("agentToolExecutor").value = JSON.stringify(example.executor, null, 2);
-        document.getElementById("agentToolPromptHint").value = example.prompt_hint;
-        document.getElementById("agentToolEnabled").checked = true;
-    }
-
-    function closeAgentToolModal() {
-        const modal = document.getElementById("agentToolModal");
-        if (modal) modal.classList.add("is-hidden");
-    }
-
-    async function saveAgentTool() {
-        const statusEl = document.getElementById("adminStatus");
-        let parameters = {};
-        let executor = {};
-        try {
-            parameters = JSON.parse(document.getElementById("agentToolParameters")?.value || "{}");
-        } catch (e) {
-            alert("参数 JSON 不合法: " + e.message);
-            return;
-        }
-        try {
-            executor = JSON.parse(document.getElementById("agentToolExecutor")?.value || "{}");
-        } catch (e) {
-            alert("执行器 JSON 不合法: " + e.message);
-            return;
-        }
-        const payload = {
-            name: document.getElementById("agentToolName")?.value || "",
-            title: document.getElementById("agentToolTitle")?.value || "",
-            description: document.getElementById("agentToolDescription")?.value || "",
-            parameters,
-            executor,
-            prompt_hint: document.getElementById("agentToolPromptHint")?.value || "",
-            enabled: !!document.getElementById("agentToolEnabled")?.checked,
-        };
-        setStatus(statusEl, "保存工具中...", "");
-        const resp = await fetch("/api/admin/agent_tools/custom", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-            setStatus(statusEl, data.detail || "工具保存失败", "error");
-            return;
-        }
-        closeAgentToolModal();
-        setStatus(statusEl, "工具已保存", "ok");
-        await loadAgentTools();
-    }
-
-    async function deleteAgentTool(name) {
-        if (!confirm("确定删除这个自定义工具吗？")) return;
-        const statusEl = document.getElementById("adminStatus");
-        const resp = await fetch("/api/admin/agent_tools/custom/" + encodeURIComponent(name), { method: "DELETE" });
-        if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            setStatus(statusEl, data.detail || "删除失败", "error");
-            return;
-        }
-        setStatus(statusEl, "工具已删除", "ok");
-        await loadAgentTools();
-    }
-
-    async function openAgentPromptEditor() {
-        if (!Object.keys(allPrompts || {}).length) {
-            await loadPrompts();
-        }
-        if (allPrompts.agent_system) {
-            editPrompt("agent_system");
-            return;
-        }
-        setStatus(document.getElementById("adminStatus"), "未找到 agent_system 提示词，请检查默认提示词配置。", "error");
+        return false;
     }
 
     document.addEventListener("DOMContentLoaded", () => {
@@ -1691,6 +1322,9 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
             });
             return;
         }
+
+        adminToolsCtrl = window.TrendSonarAdminTools.create({ setStatus });
+
         document.getElementById("reloadConfigBtn")?.addEventListener("click", loadConfig);
         document.getElementById("toggleAdvancedConfigBtn")?.addEventListener("click", toggleAdvancedConfig);
         document.getElementById("saveConfigBtn")?.addEventListener("click", saveConfig);
@@ -1702,10 +1336,10 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         document.getElementById("tabPromptsBtn")?.addEventListener("click", () => setTab("prompts"));
         document.getElementById("tabToolsBtn")?.addEventListener("click", () => setTab("tools"));
 
-        document.getElementById("refreshPromptsBtn")?.addEventListener("click", loadPrompts);
-        document.getElementById("refreshAgentToolsBtn")?.addEventListener("click", loadAgentTools);
-        document.getElementById("addAgentToolBtn")?.addEventListener("click", () => openAgentToolModal());
-        document.getElementById("editAgentPromptBtn")?.addEventListener("click", openAgentPromptEditor);
+        document.getElementById("refreshPromptsBtn")?.addEventListener("click", () => adminToolsCtrl.loadPrompts());
+        document.getElementById("refreshAgentToolsBtn")?.addEventListener("click", () => adminToolsCtrl.loadAgentTools());
+        document.getElementById("addAgentToolBtn")?.addEventListener("click", () => adminToolsCtrl.openAgentToolModal());
+        document.getElementById("editAgentPromptBtn")?.addEventListener("click", () => adminToolsCtrl.openAgentPromptEditor());
 
         document.getElementById("refreshLogsBtn")?.addEventListener("click", async () => {
             await refreshLogFiles(true);
@@ -1713,16 +1347,15 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         });
         document.getElementById("clearLogsBtn")?.addEventListener("click", clearLogs);
         document.getElementById("logSourceSelect")?.addEventListener("change", async () => {
-            if (logsTimer) {
-                clearInterval(logsTimer);
-                logsTimer = null;
-            }
+            stopLogsPolling();
             renderedLimit = LOG_PAGE_SIZE;
             fullLogLines = [];
             const source = getSelectedLogSource();
             if (source === "realtime") {
                 await fetchRealtimeLogs();
-                logsTimer = setInterval(fetchRealtimeLogs, 1500);
+                if (activeTab === "logs" && getSelectedLogSource() === "realtime") {
+                    logsTimer = setInterval(fetchRealtimeLogs, 1500);
+                }
             } else {
                 await fetchLogFile(source);
             }
@@ -1731,18 +1364,36 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
 
         document.getElementById("reloadSourcesBtn")?.addEventListener("click", loadSources);
         document.getElementById("addSourceBtn")?.addEventListener("click", addSource);
-        document.getElementById("closePromptModalBtn")?.addEventListener("click", closePromptModal);
-        document.getElementById("cancelPromptBtn")?.addEventListener("click", closePromptModal);
-        document.getElementById("savePromptBtn")?.addEventListener("click", savePrompt);
+        document.getElementById("closePromptModalBtn")?.addEventListener("click", () => adminToolsCtrl.closePromptModal());
+        document.getElementById("cancelPromptBtn")?.addEventListener("click", () => adminToolsCtrl.closePromptModal());
+        document.getElementById("savePromptBtn")?.addEventListener("click", (e) => adminToolsCtrl.savePrompt(e.currentTarget));
         document.getElementById("closeSourceFormModalBtn")?.addEventListener("click", closeSourceFormModal);
         document.getElementById("cancelSourceFormBtn")?.addEventListener("click", closeSourceFormModal);
         document.getElementById("saveSourceFormBtn")?.addEventListener("click", saveSourceForm);
         document.getElementById("closeSourcePreviewModalBtn")?.addEventListener("click", closeSourcePreviewModal);
         document.getElementById("closeSourcePreviewFooterBtn")?.addEventListener("click", closeSourcePreviewModal);
-        document.getElementById("closeAgentToolModalBtn")?.addEventListener("click", closeAgentToolModal);
-        document.getElementById("cancelAgentToolBtn")?.addEventListener("click", closeAgentToolModal);
-        document.getElementById("saveAgentToolBtn")?.addEventListener("click", saveAgentTool);
-        document.getElementById("fillSearxngExampleBtn")?.addEventListener("click", () => fillAgentToolExample("searxng"));
+        document.getElementById("closeAgentToolModalBtn")?.addEventListener("click", () => adminToolsCtrl.closeAgentToolModal());
+        document.getElementById("cancelAgentToolBtn")?.addEventListener("click", () => adminToolsCtrl.closeAgentToolModal());
+        document.getElementById("saveAgentToolBtn")?.addEventListener("click", (e) => adminToolsCtrl.saveAgentTool(e.currentTarget));
+        document.getElementById("fillSearxngExampleBtn")?.addEventListener("click", () => adminToolsCtrl.fillAgentToolExample("searxng"));
+
+        // 为全部 4 个后台弹窗绑定遮罩点击与 ESC 键关闭。
+        [
+            ["promptModal", () => adminToolsCtrl.closePromptModal()],
+            ["sourceFormModal", closeSourceFormModal],
+            ["sourcePreviewModal", closeSourcePreviewModal],
+            ["agentToolModal", () => adminToolsCtrl.closeAgentToolModal()]
+        ].forEach(([id, closer]) => {
+            const el = document.getElementById(id);
+            if (el) {
+                el.addEventListener("click", (e) => {
+                    if (e.target === el) closer();
+                });
+            }
+        });
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") closeTopAdminModal();
+        });
 
         const logViewer = document.getElementById("logViewer");
         if (logViewer) logViewer.addEventListener("scroll", onLogScroll);
@@ -1752,7 +1403,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
             if (!actionEl) return;
             const action = actionEl.dataset.action;
             if (action === "edit-prompt") {
-                editPrompt(actionEl.dataset.promptKey || "");
+                adminToolsCtrl.editPrompt(actionEl.dataset.promptKey || "");
                 return;
             }
             if (action === "open-source-preview") {
@@ -1764,7 +1415,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
                 return;
             }
             if (action === "test-source") {
-                testSource(Number(actionEl.dataset.sourceIndex || 0));
+                testSource(Number(actionEl.dataset.sourceIndex || 0), actionEl);
                 return;
             }
             if (action === "remove-source") {
@@ -1776,19 +1427,19 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
                 return;
             }
             if (action === "open-agent-tool-test") {
-                openAgentToolTest(actionEl.dataset.toolName || "");
+                adminToolsCtrl.openAgentToolTest(actionEl.dataset.toolName || "");
                 return;
             }
             if (action === "open-agent-tool-modal") {
-                openAgentToolModal(actionEl.dataset.toolName || "");
+                adminToolsCtrl.openAgentToolModal(actionEl.dataset.toolName || "");
                 return;
             }
             if (action === "delete-agent-tool") {
-                deleteAgentTool(actionEl.dataset.toolName || "");
+                adminToolsCtrl.deleteAgentTool(actionEl.dataset.toolName || "", actionEl);
                 return;
             }
             if (action === "run-agent-tool-test") {
-                runAgentToolTest(actionEl.dataset.toolName || "");
+                adminToolsCtrl.runAgentToolTest(actionEl.dataset.toolName || "", actionEl);
                 return;
             }
             if (action === "test-ai-model") {
@@ -1796,17 +1447,32 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
             }
         });
 
-        document.addEventListener("change", (event) => {
+        document.addEventListener("change", async (event) => {
             const actionEl = event.target.closest("[data-action]");
             if (!actionEl) return;
             if (actionEl.dataset.action === "toggle-source-enabled") {
                 const index = Number(actionEl.dataset.sourceIndex || 0);
-                updateSourceField(index, "enabled", !!actionEl.checked);
+                if (!sources[index]) return;
+                const prevEnabled = sources[index].enabled !== false;
+                const nextEnabled = !!actionEl.checked;
+                actionEl.disabled = true;
+                updateSourceField(index, "enabled", nextEnabled);
                 renderSources();
+                const saved = await saveSources(true);
+                if (!saved && sources[index]) {
+                    updateSourceField(index, "enabled", prevEnabled);
+                    renderSources();
+                }
             }
         });
 
-        window.addEventListener("resize", resizeEditors);
+        window.addEventListener("resize", UI.debounce(resizeEditors, 150));
+        window.addEventListener("pagehide", stopLogsPolling);
         initCodeEditor();
         loadConfig();
+
+        const initTab = new URLSearchParams(window.location.search).get("tab");
+        if (initTab && initTab !== "config") {
+            setTab(initTab);
+        }
     });

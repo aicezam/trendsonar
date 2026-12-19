@@ -5,7 +5,7 @@
 
 {% block head %}
 <link rel="stylesheet" href="/static/codemirror.min.css">
-<link rel="stylesheet" href="/static/css/pages/admin.css?version=v0.1.8.6">
+<link rel="stylesheet" href="/static/css/pages/admin.css?v={{ settings.VERSION }}">
 {% endblock %}
 
 {% block content %}
@@ -85,7 +85,7 @@
         <div id="adminStatus" class="admin-status"></div>
         {% endif %}
     </div>
-    <div id="promptModal" class="modal-overlay is-hidden">
+    <div id="promptModal" class="modal-overlay is-hidden" role="dialog" aria-modal="true">
         <div class="modal">
             <div class="modal-header">
                 <h3 id="modalTitle">编辑提示词</h3>
@@ -117,7 +117,7 @@
             </div>
         </div>
     </div>
-    <div id="sourceFormModal" class="modal-overlay is-hidden">
+    <div id="sourceFormModal" class="modal-overlay is-hidden" role="dialog" aria-modal="true">
         <div class="modal source-form-modal">
             <div class="modal-header">
                 <h3 id="sourceFormModalTitle">新增新闻源</h3>
@@ -148,7 +148,7 @@
             </div>
         </div>
     </div>
-    <div id="sourcePreviewModal" class="modal-overlay is-hidden">
+    <div id="sourcePreviewModal" class="modal-overlay is-hidden" role="dialog" aria-modal="true">
         <div class="modal source-preview-modal">
             <div class="modal-header">
                 <h3 id="sourcePreviewModalTitle">新闻源测试结果</h3>
@@ -163,7 +163,7 @@
             </div>
         </div>
     </div>
-    <div id="agentToolModal" class="modal-overlay is-hidden">
+    <div id="agentToolModal" class="modal-overlay is-hidden" role="dialog" aria-modal="true">
         <div class="modal">
             <div class="modal-header">
                 <h3 id="agentToolModalTitle">新增工具</h3>
@@ -221,8 +221,9 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/codemirror.min.js"></script>
-<script src="/static/yaml.min.js"></script>
+<script src="/static/codemirror.min.js?v={{ settings.VERSION }}"></script>
+<script src="/static/yaml.min.js?v={{ settings.VERSION }}"></script>
 <script id="page-data" type="application/json">{{ {"authed": authed} | tojson }}</script>
-<script src="/static/js/pages/admin.js?version=v0.1.8.8"></script>
+<script src="/static/js/pages/admin-tools.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/pages/admin.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

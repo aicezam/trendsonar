@@ -337,7 +337,8 @@ def _title_overlap_score(source_news: News, candidate: News) -> float:
     if not left or not right:
         return 0.0
     overlap = len(left & right)
-    if overlap < 6:
+    min_required = min(6, max(2, min(len(left), len(right)) - 1))
+    if overlap < min_required:
         return 0.0
     return overlap / max(1, min(len(left), len(right)))
 
@@ -410,13 +411,19 @@ def rerank_similar_news(
     """
 
     reranked: list[tuple[float, News]] = []
+    source_has_vec = _loaded_embedding(source_news) is not None
     for score, item in search_result.items:
         passed, vector_similarity = _passes_similarity_filter(source_news, item, search_result.terms)
         if not passed:
             continue
-        final_score = float(score)
+        base_score = float(score)
         if vector_similarity > 0:
-            final_score = final_score * 0.62 + vector_similarity * 0.38
+            final_score = base_score * 0.62 + vector_similarity * 0.38
+        elif source_has_vec:
+            # 防止未加载向量的后排候选按 1.0 倍文本分反超已计算向量的前排候选（消除分数倒挂）
+            final_score = base_score * 0.62
+        else:
+            final_score = base_score
         reranked.append((final_score, item))
 
     reranked.sort(key=lambda value: value[0], reverse=True)

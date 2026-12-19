@@ -1,16 +1,58 @@
 import json
 import os
+import re
+import threading
+import time
 from pathlib import Path
 from typing import Dict, Any, Optional
-from app.core.config import get_settings
+from app.core.config import BASE_DIR, get_settings
 from app.core.logger import logger
 
-DATA_DIR = Path("data")
+DATA_DIR = BASE_DIR / "data"
 PROMPTS_FILE = DATA_DIR / "prompts.json"
 DEFAULTS_FILE = Path(__file__).parent / "prompts_defaults.json"
+_PLACEHOLDER_RE = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)\}(?!\})")
+_EDITABLE_PROMPT_FIELDS = {"system_prompt", "user_prompt"}
+
+
+def render_prompt_template(raw: str, kwargs: Dict[str, Any], *, prompt_key: str = "") -> str:
+    """
+    输入:
+    - `raw`: 提示词原始模板文本
+    - `kwargs`: 模板替换参数字典
+    - `prompt_key`: 提示词标识（仅用于告警日志）
+
+    输出:
+    - 安全渲染后的提示词文本
+
+    作用:
+    - 仅替换单层命名占位符 `{var}`，避免模板中的 JSON 花括号 `{...}` 或 `{{...}}` 引发
+      `str.format` 崩溃，也不因缺少单个可选变量导致全部有效变量退化为未替换文本。
+    """
+
+    if not raw:
+        return ""
+
+    missing_keys: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in kwargs:
+            val = kwargs[name]
+            return "" if val is None else str(val)
+        missing_keys.append(name)
+        return match.group(0)
+
+    rendered = _PLACEHOLDER_RE.sub(_replace, raw)
+    # 还原历史模板中为兼容 str.format 转义的双花括号
+    rendered = rendered.replace("{{", "{").replace("}}", "}")
+    if missing_keys:
+        logger.warning(f"提示词模板渲染缺少变量 key={prompt_key}, missing={sorted(set(missing_keys))}")
+    return rendered
 
 class PromptManager:
     def __init__(self):
+        self._lock = threading.Lock()
         self._prompts: Dict[str, Dict[str, str]] = {}
         self.load_prompts()
 
@@ -85,18 +127,22 @@ class PromptManager:
                 self._prompts = defaults
 
     def _save_prompts(self, prompts: Dict[str, Dict[str, str]]):
-        """保存提示词到文件"""
-        # 确保目录存在
-        if not DATA_DIR.exists():
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            
-        with open(PROMPTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(prompts, f, ensure_ascii=False, indent=2)
+        """以临时文件原子方式保存提示词到磁盘，防止并发写入损坏文件"""
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path = PROMPTS_FILE.with_name(f".{PROMPTS_FILE.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        with self._lock:
+            try:
+                tmp_path.write_text(json.dumps(prompts, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp_path, PROMPTS_FILE)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
 
     def get_prompt(self, key: str) -> Dict[str, str]:
         """获取指定 key 的提示词配置"""
-        # 如果 key 不在 _prompts 中，尝试从 defaults 重新获取（作为兜底）
-        # 但通常 _prompts 已经包含了 defaults
         return self._prompts.get(key, {})
 
     def get_system_prompt(self, key: str, **kwargs) -> str:
@@ -105,12 +151,7 @@ class PromptManager:
         raw = p.get("system_prompt", "")
         if not raw:
             return ""
-        try:
-            return raw.format(**kwargs)
-        except KeyError:
-            # 如果缺少参数，返回原始字符串或部分格式化
-            logger.warning(f"System prompt formatting missing keys for {key}")
-            return raw
+        return render_prompt_template(raw, kwargs, prompt_key=f"{key}.system")
 
     def get_user_prompt(self, key: str, **kwargs) -> str:
         """获取格式化后的 user prompt"""
@@ -118,21 +159,21 @@ class PromptManager:
         raw = p.get("user_prompt", "")
         if not raw:
             return ""
-        try:
-            return raw.format(**kwargs)
-        except KeyError:
-            logger.warning(f"User prompt formatting missing keys for {key}")
-            return raw
+        return render_prompt_template(raw, kwargs, prompt_key=f"{key}.user")
 
-    def update_prompt(self, key: str, data: Dict[str, str]):
-        """更新提示词配置"""
-        if key in self._prompts:
-            self._prompts[key].update(data)
-            self._save_prompts(self._prompts)
-        else:
-            # 如果是新的 key，则添加
-            self._prompts[key] = data
-            self._save_prompts(self._prompts)
+    def update_prompt(self, key: str, data: Dict[str, Any]):
+        """更新提示词配置，仅允许修改白名单字段（system_prompt / user_prompt）"""
+        if key not in self._prompts:
+            raise KeyError(f"Prompt key not found: {key}")
+        filtered = {
+            field: str(value)
+            for field, value in (data or {}).items()
+            if field in _EDITABLE_PROMPT_FIELDS and value is not None
+        }
+        if not filtered:
+            return
+        self._prompts[key].update(filtered)
+        self._save_prompts(self._prompts)
 
     def get_all_prompts(self) -> Dict[str, Dict[str, str]]:
         """获取所有提示词"""

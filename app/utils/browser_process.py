@@ -74,7 +74,15 @@ async def _run_pkill(pattern: str) -> int:
         logger.debug("容器内未安装 pkill，将使用 /proc 扫描方式清理浏览器进程")
         return -1
 
-    stdout, stderr = await process.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5.0)
+    except asyncio.TimeoutError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        logger.warning(f"清理浏览器进程命令超时: pattern={pattern}")
+        return 1
     if process.returncode not in (0, 1):
         detail = (stderr or stdout or b"").decode("utf-8", errors="ignore").strip()
         logger.warning(f"清理浏览器进程失败: pattern={pattern}, code={process.returncode}, detail={detail[:200]}")
@@ -94,6 +102,7 @@ def _iter_matched_pids(patterns: Iterable[str]) -> list[int]:
     """
 
     current_pid = os.getpid()
+    parent_pid = os.getppid()
     normalized_patterns = [item.lower() for item in patterns if item]
     matched: list[int] = []
 
@@ -107,7 +116,7 @@ def _iter_matched_pids(patterns: Iterable[str]) -> list[int]:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        if pid in (0, 1, current_pid):
+        if pid in (0, 1, current_pid, parent_pid):
             continue
 
         try:
@@ -117,6 +126,8 @@ def _iter_matched_pids(patterns: Iterable[str]) -> list[int]:
 
         cmdline = raw_cmdline.replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
         if not cmdline:
+            continue
+        if "uvicorn" in cmdline or "main:app" in cmdline:
             continue
         if any(pattern in cmdline for pattern in normalized_patterns):
             matched.append(pid)

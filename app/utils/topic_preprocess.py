@@ -11,7 +11,7 @@ import numpy as np
 
 
 _NOISE_PATTERNS = [
-    r"\s+-\s+May\s+\d{1,2},\s+\d{4}$",
+    r"\s+-\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},\s+\d{4}$",
     r"\s+-\s+\d{4}年\d{1,2}月\d{1,2}日$",
     r"\s*[\[\(（【].{0,12}(快讯|滚动|组图|视频|图集).{0,12}[\]\)）】]\s*",
     r"\s*[-_—|｜]\s*(新华网|央视新闻|中新网|环球网|观察者网).*$",

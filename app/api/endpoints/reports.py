@@ -16,7 +16,7 @@ import json
 import re
 import time as perf_time
 
-from fastapi import APIRouter, HTTPException, Query, Depends
+from fastapi import APIRouter, HTTPException, Query, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import Text, cast, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,10 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import verify_admin_access
 from app.core.database import get_db
 from app.models.news import News
+from app.services.admin_service import is_admin_request
 from app.services.report_service import report_service
 from app.services.task_manager import task_manager
 from app.utils.news_query import build_news_query_filters
 from app.utils.news_ranking import sort_news_by_composite_score
+from app.utils.rate_limit import enforce_rate_limit
 from app.utils.ttl_cache import TtlMemoryCache
 from app.utils.tools import normalize_regions_to_countries
 
@@ -40,6 +42,11 @@ _TERM_ANALYSIS_CACHE = TtlMemoryCache[dict[str, Any]](
     ttl_seconds=TERM_ANALYSIS_CACHE_TTL_SECONDS,
     max_size=TERM_ANALYSIS_CACHE_SIZE,
 )
+
+
+def clear_report_endpoint_caches() -> None:
+    """清理报告接口层的词项分析缓存。"""
+    _TERM_ANALYSIS_CACHE.clear()
 
 
 def _clean_cache_part(value: Optional[str]) -> str:
@@ -259,25 +266,26 @@ async def get_recent_reports(
 @router.get("/history")
 async def get_report_history(
     limit: int = Query(20, ge=1, le=100),
-    report_type: str = Query("keyword", regex="^(global|keyword)$"),
+    report_type: str = Query("keyword", pattern="^(global|keyword)$"),
     keyword: Optional[str] = None,
 ):
     """
     输入:
     - `limit`: 返回数量
     - `report_type`: 报告类型 (global / keyword)
-    - `keyword`: 关键词 (当 report_type=keyword 时需提供)
+    - `keyword`: 关键词 (当 report_type=keyword 时可选提供)
 
     输出:
     - 历史报告列表
 
     作用:
-    - 管理后台查看历史生成记录
+    - 按报告类型查询历史生成记录
     """
+    if report_type == "global":
+        return await report_service.get_global_history(limit)
     if keyword:
         return await report_service.get_report_history(keyword, limit)
-
-    return await report_service.get_global_history(limit)
+    return await report_service.get_recent_reports(limit, None)
 
 
 @router.get("/load/{report_id}")
@@ -300,6 +308,7 @@ async def load_report(report_id: int):
 
 @router.get("/analysis")
 async def get_report_analysis(
+    request: Request,
     q: Optional[str] = "",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -317,7 +326,7 @@ async def get_report_analysis(
     - `start_date`/`end_date`: 起止日期（可选）
     - `category`/`region`/`source`: 过滤条件（可选）
     - `limit`: 取样上限（可选）
-    - `generate_ai`: 是否生成 AI 分析文字结论
+    - `generate_ai`: 是否生成 AI 分析文字结论（受限流保护）
 
     输出:
     - 报告分析数据（摘要、图表数据、Top 新闻、AI 分析）
@@ -325,6 +334,9 @@ async def get_report_analysis(
     作用:
     - 按条件生成报告数据，供前端图表渲染与下载
     """
+    if generate_ai:
+        enforce_rate_limit(request, scope="report_generate", limit=6, window_seconds=300)
+
     news_ids: Optional[List[int]] = None
     if ids:
         try:
@@ -332,6 +344,7 @@ async def get_report_analysis(
         except Exception:
             news_ids = None
 
+    allow_save = (not nocache) and (bool(generate_ai) or is_admin_request(request))
     return await report_service.get_analysis_data(
         keyword=q,
         start_date=start_date,
@@ -343,7 +356,7 @@ async def get_report_analysis(
         generate_ai=generate_ai,
         use_cache=False if news_ids else True,
         news_ids=news_ids,
-        save_cache=False if nocache else True,
+        save_cache=allow_save,
     )
 
 
@@ -416,17 +429,20 @@ async def get_report_term_analysis(
         raise HTTPException(status_code=400, detail="term is required")
     elapsed_start = perf_time.perf_counter()
     range_key = (range or "30d").strip().lower()
+    date_filter = "all"
     if not start_date and not end_date and range_key != "all":
         now = datetime.now()
-        if range_key == "year":
+        if range_key == "24h":
+            date_filter = "24h"
+        elif range_key == "year":
             start_date = (now - timedelta(days=365)).strftime("%Y-%m-%d")
+            end_date = now.strftime("%Y-%m-%d")
         elif range_key == "7d":
             start_date = (now - timedelta(days=7)).strftime("%Y-%m-%d")
-        elif range_key == "24h":
-            start_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            end_date = now.strftime("%Y-%m-%d")
         else:
             start_date = (now - timedelta(days=30)).strftime("%Y-%m-%d")
-        end_date = now.strftime("%Y-%m-%d")
+            end_date = now.strftime("%Y-%m-%d")
 
     cache_key = _term_analysis_cache_key(
         query=query,
@@ -439,11 +455,10 @@ async def get_report_term_analysis(
     )
     cached = _TERM_ANALYSIS_CACHE.get(cache_key)
     if cached is not None:
-        payload = deepcopy(cached)
-        summary = payload.setdefault("summary", {})
+        summary = dict(cached.get("summary") or {})
         summary["cached"] = True
         summary["elapsed_ms"] = round((perf_time.perf_counter() - elapsed_start) * 1000, 1)
-        return payload
+        return {**cached, "summary": summary}
 
     term_condition = _term_match_conditions(query, dialect_name=_db_dialect_name(db))
 
@@ -457,7 +472,7 @@ async def get_report_term_analysis(
             func.coalesce(func.sum(News.sentiment_score), 0.0).label("sentiment_sum"),
             func.count(News.sentiment_score).label("sentiment_count"),
         ),
-        date="all",
+        date=date_filter,
         start_date=start_date,
         end_date=end_date,
         category=category,
@@ -512,7 +527,7 @@ async def get_report_term_analysis(
             News.keywords,
             News.entities,
         ),
-        date="all",
+        date=date_filter,
         start_date=start_date,
         end_date=end_date,
         category=category,
@@ -610,6 +625,7 @@ async def get_report_term_analysis(
 
 @router.post("/generate")
 async def generate_report_background(
+    request: Request,
     q: Optional[str] = "",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -626,8 +642,9 @@ async def generate_report_background(
     - 任务提交状态
 
     作用:
-    - 异步触发报告生成任务
+    - 异步触发报告生成任务（带访客限流与任务去重）
     """
+    enforce_rate_limit(request, scope="report_generate", limit=6, window_seconds=300)
     params = {
         "q": q or "",
         "start_date": start_date or "",

@@ -35,23 +35,33 @@ def normalize_datetime(value: Any) -> Optional[datetime]:
     - `value`: datetime、ISO 字符串或其他可选时间值
 
     输出:
-    - 解析后的 datetime；无法解析时返回 None
+    - 统一转换为本地无时区（naive）的 datetime；无法解析时返回 None
 
     作用:
-    - 将新闻发布时间统一转换成可比较的时间对象。
+    - 避免 aware/naive 混用引发 `TypeError` 及丢弃 UTC 时区导致的 8 小时偏差。
     """
 
     if isinstance(value, datetime):
-        return value
+        return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return None
         try:
-            return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
         except ValueError:
             return None
     return None
+
+
+def _safe_timestamp(dt: datetime) -> Optional[float]:
+    if dt == datetime.min:
+        return None
+    try:
+        return dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def calculate_news_composite_scores(
@@ -82,17 +92,19 @@ def calculate_news_composite_scores(
 
     min_heat = min(heat_values, default=0.0)
     max_heat = max(heat_values, default=0.0)
-    min_ts = min((dt.timestamp() for dt in time_values if dt != datetime.min), default=0.0)
-    max_ts = max((dt.timestamp() for dt in time_values if dt != datetime.min), default=0.0)
+    ts_values = [_safe_timestamp(dt) for dt in time_values]
+    valid_ts = [ts for ts in ts_values if ts is not None]
+    min_ts = min(valid_ts, default=0.0)
+    max_ts = max(valid_ts, default=0.0)
 
     scores: dict[int, float] = {}
-    for item, heat, publish_time in zip(rows, heat_values, time_values):
+    for item, heat, ts in zip(rows, heat_values, ts_values):
         news_id = int(get_news_field(item, "id", 0) or 0)
         heat_score = (heat - min_heat) / (max_heat - min_heat) if max_heat > min_heat else 1.0
-        if publish_time == datetime.min:
+        if ts is None:
             time_score = 0.0
         elif max_ts > min_ts:
-            time_score = (publish_time.timestamp() - min_ts) / (max_ts - min_ts)
+            time_score = (ts - min_ts) / (max_ts - min_ts)
         else:
             time_score = 1.0
         scores[news_id] = heat_weight * heat_score + time_weight * time_score

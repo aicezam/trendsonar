@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
 from sqlalchemy import desc, select, asc, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.exceptions import AIConfigurationError
 from app.core.logger import logger
@@ -20,6 +21,7 @@ from app.api.deps import verify_admin_access
 from app.models.news import News
 from app.models.topic import Topic, TopicTimelineItem
 from app.services.ai_service import ai_service
+from app.services.task_manager import task_manager
 from app.services.topic_service import topic_service
 from app.utils.tools import normalize_regions_to_countries
 
@@ -227,8 +229,12 @@ async def manual_create_topic(
         await db.commit()
         await db.refresh(topic)
         
-        # 添加后台任务进行扫描，并允许包含已归类的新闻
-        background_tasks.add_task(topic_service.run_topic_scan_in_background, topic.id, include_used=True)
+        # 通过 task_manager 按 topic_id 互斥触发后台扫描，防止并发修改同一专题时间轴
+        await task_manager.start_background(
+            f"topic_scan:{topic.id}",
+            lambda tid=topic.id: topic_service.run_topic_scan_in_background(tid, include_used=True),
+            progress=f"专题 #{topic.id} 扫描匹配中",
+        )
         
     except ValueError as e:
         await db.rollback()
@@ -265,8 +271,12 @@ async def update_topic(
         await db.commit()
         await db.refresh(topic)
         
-        # 添加后台任务进行扫描，并允许包含已归类的新闻
-        background_tasks.add_task(topic_service.run_topic_scan_in_background, topic.id, include_used=True)
+        # 通过 task_manager 按 topic_id 互斥触发后台扫描，防止并发修改同一专题时间轴
+        await task_manager.start_background(
+            f"topic_scan:{topic.id}",
+            lambda tid=topic.id: topic_service.run_topic_scan_in_background(tid, include_used=True),
+            progress=f"专题 #{topic.id} 扫描匹配中",
+        )
         
     except ValueError as e:
         await db.rollback()
@@ -312,6 +322,7 @@ async def get_topics_list(
     effective_updated_expr = func.coalesce(activity_subq.c.last_activity_time, Topic.updated_time)
     stmt = _apply_topic_filters(
         select(Topic, effective_updated_expr.label("effective_updated_time"))
+        .options(defer(Topic.record))
         .outerjoin(activity_subq, activity_subq.c.topic_id == Topic.id)
         .where(Topic.status == "active"),
         date=date,
@@ -361,8 +372,8 @@ async def get_topics_list(
         total = len(scored_topics)
         items = [(topic, effective_updated_time) for _, topic, effective_updated_time in scored_topics[offset : offset + size]]
     else:
-        ordered_stmt = _order_topics(stmt, sort_by, effective_updated_expr)
-        total = (await db.execute(select(func.count()).select_from(ordered_stmt.subquery()))).scalar_one()
+        ordered_stmt = _order_topics(stmt.options(defer(Topic.embedding)), sort_by, effective_updated_expr)
+        total = (await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))).scalar_one()
         items = (await db.execute(ordered_stmt.offset(offset).limit(size))).all()
     
     return {
@@ -415,7 +426,12 @@ async def get_topic_detail(
 
     news_cards: List[Dict] = []
     if news_ids:
-        news_stmt = select(News).where(News.id.in_(list(news_ids))).order_by(desc(News.publish_date))
+        news_stmt = (
+            select(News)
+            .options(defer(News.content), defer(News.embedding))
+            .where(News.id.in_(list(news_ids)))
+            .order_by(desc(News.publish_date))
+        )
         news_list = (await db.execute(news_stmt)).scalars().all()
         
         for n in news_list:
@@ -460,8 +476,6 @@ async def get_topic_detail(
             "start_time": topic.start_time.isoformat() if topic.start_time else None,
             "updated_time": topic.updated_time.isoformat() if topic.updated_time else None,
             "heat_score": float(topic.heat_score or 0.0),
-            "summary": topic.summary,
-            "record": topic.record,
         },
         "timeline": timeline,
         "news": news_cards,
@@ -498,7 +512,12 @@ async def get_topic_trends(topic_id: int, db: AsyncSession = Depends(get_db)) ->
     news_list: List[News] = []
     if news_ids:
         news_list = (
-            await db.execute(select(News).where(News.id.in_(list(news_ids))).order_by(asc(News.publish_date)))
+            await db.execute(
+                select(News)
+                .options(defer(News.content), defer(News.embedding))
+                .where(News.id.in_(list(news_ids)))
+                .order_by(asc(News.publish_date))
+            )
         ).scalars().all()
 
     if news_list:
@@ -631,10 +650,10 @@ async def get_topic_trends(topic_id: int, db: AsyncSession = Depends(get_db)) ->
     }
 
 
-@router.post("/topics/{topic_id}/regenerate_overview")
+@router.post("/topics/{topic_id}/regenerate_overview", dependencies=[Depends(verify_admin_access)])
 async def regenerate_topic_overview(topic_id: int, db: AsyncSession = Depends(get_db)) -> Dict:
     """
-    手动触发重新生成专题综述
+    手动触发重新生成专题综述（仅管理员）
     """
     new_record = await topic_service.regenerate_topic_overview_action(db, topic_id)
     if new_record is None:
@@ -643,7 +662,7 @@ async def regenerate_topic_overview(topic_id: int, db: AsyncSession = Depends(ge
     return {"message": "专题综述生成成功", "record": new_record}
 
 
-@router.post("/topics/{topic_id}/timeline/{item_id}/refresh_summary")
+@router.post("/topics/{topic_id}/timeline/{item_id}/refresh_summary", dependencies=[Depends(verify_admin_access)])
 async def refresh_timeline_item_summary(
     topic_id: int,
     item_id: int,

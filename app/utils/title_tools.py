@@ -57,14 +57,23 @@ def normalize_refined_title(raw_title: str, max_chars: int = 20) -> Optional[str
     title = title.replace("```json", "").replace("```", "").strip()
     title = re.sub(r"^(短标题|标题|精简标题|新标题)\s*[:：]\s*", "", title).strip()
     title = title.strip("\"'“”‘’`，。；;：:、 ")
-    title = re.sub(r"\s+", "", title)
+    # 仅移除中文字符间的多余空格，保留英文单词/数字间的单个空格（如 Sam Altman）
+    title = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", title)
+    title = re.sub(r"\s+", " ", title).strip()
     if not title:
         return None
 
     if len(title) <= max_chars:
         return title
 
-    for sep in ("，", "。", "；", "：", "、", "-", "—", "|", "｜", " "):
+    # 若含冒号且前半段为短机构/来源前缀（<= 8 字），优先取冒号后的事件主体
+    for colon in ("：", ":"):
+        if colon in title:
+            left, right = title.split(colon, 1)
+            if len(left.strip()) <= 8 and 4 <= len(right.strip()) <= max_chars:
+                return right.strip()
+
+    for sep in ("，", "。", "；", "、", "-", "—", "|", "｜"):
         if sep in title:
             candidate = title.split(sep, 1)[0].strip()
             if 4 <= len(candidate) <= max_chars:

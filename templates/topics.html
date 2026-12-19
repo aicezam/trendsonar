@@ -2,7 +2,7 @@
 {% extends "base.html" %}
 {% block title %}专题 - {{ settings.APP_NAME }}{% endblock %}
 {% block head %}
-    <link rel="stylesheet" href="/static/css/pages/topics.css?version=v0.1.8.6">
+    <link rel="stylesheet" href="/static/css/pages/topics.css?v={{ settings.VERSION }}">
 {% endblock %}
 
 {% block content %}
@@ -154,5 +154,6 @@
 
 {% block scripts %}
 <script id="page-data" type="application/json">{{ {"isAdmin": authed, "newsCategories": settings.NEWS_CATEGORIES, "uiDefaults": ui_defaults | default(settings.UI_DEFAULTS, true)} | tojson }}</script>
-<script src="/static/js/pages/topics.js?version=v0.1.8.7"></script>
+<script src="/static/js/shared/multi-select.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/pages/topics.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

@@ -48,11 +48,13 @@ class Settings(BaseSettings):
     """
 
     APP_NAME: str = "TrendSonar"
-    VERSION: str = "0.2.8"
-    DEBUG: bool = True
+    VERSION: str = "0.2.9"
+    DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
     LOG_RETENTION_DAYS: int = 3
     PORT: int = 8193
+    TRUSTED_PROXY_IPS: str = ""
+    SSRF_ALLOWLIST: str = ""
 
     DATABASE_URL: Optional[str] = None
 
@@ -68,7 +70,7 @@ class Settings(BaseSettings):
     BACKUP_AI_BASE_URL: Optional[str] = None
     BACKUP_AI_MODEL: Optional[str] = None
     BACKUP_AI_CONCURRENCY: int = 10
-    AI_USER_AGENT: str = "TrendSonar/0.2.8"
+    AI_USER_AGENT: str = "TrendSonar/0.2.9"
 
     CRAWLER_CONCURRENCY: int = 2
     CRAWLER_CONTENT_MIN_LENGTH: int = 30
@@ -185,9 +187,9 @@ class Settings(BaseSettings):
 
         return (
             init_settings,
-            yaml_settings,
             env_settings,
             dotenv_settings,
+            yaml_settings,
             file_secret_settings,
         )
 
