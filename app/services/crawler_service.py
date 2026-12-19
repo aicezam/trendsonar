@@ -177,6 +177,35 @@ class CrawlerService:
         headers.update({k: v for k, v in overrides.items() if v is not None})
         return headers
 
+    def feed_fetch_headers(self, **overrides: str) -> Dict[str, str]:
+        """
+        输入:
+        - `overrides`: 可选覆盖请求头键值对
+
+        输出:
+        - 面向 RSS/Atom/JSON 订阅源的标准请求头字典
+
+        作用:
+        - 使用诚实的订阅客户端 UA 与 XML/JSON Accept 头，避免伪装 Chrome UA 却无浏览器 TLS 指纹时被 Akamai/Cloudflare WAF 误拦（如 403/假 404）。
+        """
+        current = get_settings()
+        ua = f"{current.APP_NAME}/{current.VERSION} (+https://github.com/aicezam/trendsonar)"
+        headers = {
+            "User-Agent": ua,
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, application/json, text/xml;q=0.9, */*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        headers.update({k: v for k, v in overrides.items() if v is not None})
+        return headers
+
+    def _alternate_feed_headers(self, session: aiohttp.ClientSession) -> Dict[str, str]:
+        """根据当前会话 UA 选择相反策略（RSS UA <-> 浏览器 UA）用于 403/404/406 单次回退重试。"""
+        session_headers = getattr(session, "headers", None) or {}
+        current_ua = str(session_headers.get("User-Agent") or "")
+        if "Mozilla/5.0" in current_ua:
+            return self.feed_fetch_headers()
+        return self._default_headers()
+
     def _decode_response_body(self, body: bytes, content_type: str = "") -> str:
         """优先严格 UTF-8 解码，忽略误导性 iso-8859-1，再识别 HTML/XML 编码声明与 GB18030。"""
         encodings: List[str] = []
@@ -715,127 +744,145 @@ class CrawlerService:
                 )
 
         try:
-            async with session.get(url, timeout=self._source_fetch_timeout()) as resp:
-                if resp.status != 200:
-                    logger.error(f"抓取失败 {name}: HTTP {resp.status}")
-                    _record(0, False, f"HTTP {resp.status}")
-                    return []
+            timeout = self._source_fetch_timeout()
+            status_code = 0
+            content_type = ""
+            raw_bytes = b""
 
-                content_type = resp.headers.get("Content-Type", "").lower()
-                raw_bytes = await read_limited_bytes(resp, MAX_SOURCE_FEED_BYTES)
-                text = self._decode_response_body(raw_bytes, content_type)
+            async with session.get(url, timeout=timeout) as resp:
+                status_code = resp.status
+                if status_code == 200:
+                    content_type = resp.headers.get("Content-Type", "").lower()
+                    raw_bytes = await read_limited_bytes(resp, MAX_SOURCE_FEED_BYTES)
 
-                items = []
-                parsed_as_json = False
+            # 对部分依赖特定 UA 的站点，在 403/404/406 时用备选 UA profile 单次回退重试
+            if status_code in (403, 404, 406):
+                alt_headers = self._alternate_feed_headers(session)
+                async with session.get(url, timeout=timeout, headers=alt_headers) as retry_resp:
+                    status_code = retry_resp.status
+                    if status_code == 200:
+                        content_type = retry_resp.headers.get("Content-Type", "").lower()
+                        raw_bytes = await read_limited_bytes(retry_resp, MAX_SOURCE_FEED_BYTES)
 
-                if "json" in content_type or text.lstrip().startswith(("{", "[")):
-                    try:
-                        data = json.loads(text)
-                        parsed_as_json = True
-                        raw_items = extract_json_news_items(data)
+            if status_code != 200:
+                logger.error(f"抓取失败 {name}: HTTP {status_code}")
+                _record(0, False, f"HTTP {status_code}")
+                return []
 
-                        normalized_items = [
-                            item for raw_item in raw_items if (item := normalize_json_news_item(raw_item))
-                        ]
+            text = self._decode_response_body(raw_bytes, content_type)
 
-                        for item in ensure_unique_json_item_links(normalized_items):
-                            item_link = urljoin(str(url or ""), item.get("link") or "")
-                            item_orig = urljoin(str(url or ""), item.get("original_link") or item_link)
-                            p = self._process_meta(
-                                name,
-                                weight,
-                                item.get("title"),
-                                item_link,
-                                item.get("publish_date", datetime.now()),
-                                summary=item.get("summary"),
-                                content=item.get("content"),
-                                original_url=item_orig,
-                            )
-                            if p:
-                                items.append(p)
-                    except Exception as e:
-                        if "json" in content_type:
-                            logger.warning(f"JSON解析失败 {name}: {e}")
+            items = []
+            parsed_as_json = False
 
-                if not items and not parsed_as_json:
-                    try:
-                        features = "xml"
-                        try:
-                            import lxml  # noqa: F401
+            if "json" in content_type or text.lstrip().startswith(("{", "[")):
+                try:
+                    data = json.loads(text)
+                    parsed_as_json = True
+                    raw_items = extract_json_news_items(data)
 
-                            features = "lxml-xml"
-                        except ImportError:
-                            pass
+                    normalized_items = [
+                        item for raw_item in raw_items if (item := normalize_json_news_item(raw_item))
+                    ]
 
-                        soup = BeautifulSoup(text, features)
-                        rss_items = soup.find_all("item") or soup.find_all("entry")
-                        if rss_items:
-                            for item in rss_items:
-                                title_elem = item.find("title")
-                                title = title_elem.text if title_elem else ""
-
-                                link = ""
-                                link_elems = item.find_all("link")
-                                for le in link_elems:
-                                    rel = (le.get("rel") or "")
-                                    if isinstance(rel, list):
-                                        rel = " ".join(rel)
-                                    href = (le.get("href") or "").strip()
-                                    if href and (not rel or "alternate" in rel.lower()):
-                                        link = href
-                                        break
-                                if not link and link_elems:
-                                    link = (link_elems[0].text or "").strip() or (link_elems[0].get("href") or "").strip()
-                                if link:
-                                    link = urljoin(str(url or ""), link)
-
-                                desc_elem = item.find("content:encoded") or item.find("content")
-                                if not desc_elem:
-                                    desc_elem = item.find("description") or item.find("summary")
-
-                                summary = desc_elem.text if desc_elem else ""
-                                content = summary
-
-                                pub_date = datetime.now()
-                                date_elem = (
-                                    item.find("pubDate")
-                                    or item.find("published")
-                                    or item.find("dc:date")
-                                    or item.find("updated")
-                                )
-                                if date_elem and date_elem.text:
-                                    parsed_dt = parse_json_datetime(date_elem.text.strip())
-                                    if parsed_dt is not None:
-                                        pub_date = parsed_dt
-
-                                p = self._process_meta(name, weight, title, link, pub_date, summary, content=content)
-                                if p:
-                                    items.append(p)
-                            if items:
-                                _record(len(items), True, None)
-                                return items
-                    except Exception as e:
-                        logger.warning(f"RSS/XML解析失败 {name}: {e}")
-
-                if not items and not parsed_as_json and not self._is_blocked_or_interstitial_content(text, str(url or "")):
-                    logger.info(f"常规解析失败，尝试 AI 提取: {name}")
-                    extracted_items = await ai_service.extract_news_info(text[:12000])
-                    for item in extracted_items:
-                        raw_link = urljoin(str(url or ""), item.get("link") or "") if item.get("link") else ""
+                    for item in ensure_unique_json_item_links(normalized_items):
+                        item_link = urljoin(str(url or ""), item.get("link") or "")
+                        item_orig = urljoin(str(url or ""), item.get("original_link") or item_link)
                         p = self._process_meta(
-                            name, weight, item.get("title"), raw_link, datetime.now(), item.get("summary")
+                            name,
+                            weight,
+                            item.get("title"),
+                            item_link,
+                            item.get("publish_date", datetime.now()),
+                            summary=item.get("summary"),
+                            content=item.get("content"),
+                            original_url=item_orig,
                         )
                         if p:
                             items.append(p)
+                except Exception as e:
+                    if "json" in content_type:
+                        logger.warning(f"JSON解析失败 {name}: {e}")
 
-                _record(len(items), bool(items), None if items else "未提取到新闻条目")
-                return items
+            if not items and not parsed_as_json:
+                try:
+                    features = "xml"
+                    try:
+                        import lxml  # noqa: F401
+
+                        features = "lxml-xml"
+                    except ImportError:
+                        pass
+
+                    soup = BeautifulSoup(text, features)
+                    rss_items = soup.find_all("item") or soup.find_all("entry")
+                    if rss_items:
+                        for item in rss_items:
+                            title_elem = item.find("title")
+                            title = title_elem.text if title_elem else ""
+
+                            link = ""
+                            link_elems = item.find_all("link")
+                            for le in link_elems:
+                                rel = (le.get("rel") or "")
+                                if isinstance(rel, list):
+                                    rel = " ".join(rel)
+                                href = (le.get("href") or "").strip()
+                                if href and (not rel or "alternate" in rel.lower()):
+                                    link = href
+                                    break
+                            if not link and link_elems:
+                                link = (link_elems[0].text or "").strip() or (link_elems[0].get("href") or "").strip()
+                            if link:
+                                link = urljoin(str(url or ""), link)
+
+                            desc_elem = item.find("content:encoded") or item.find("content")
+                            if not desc_elem:
+                                desc_elem = item.find("description") or item.find("summary")
+
+                            summary = desc_elem.text if desc_elem else ""
+                            content = summary
+
+                            pub_date = datetime.now()
+                            date_elem = (
+                                item.find("pubDate")
+                                or item.find("published")
+                                or item.find("dc:date")
+                                or item.find("updated")
+                            )
+                            if date_elem and date_elem.text:
+                                parsed_dt = parse_json_datetime(date_elem.text.strip())
+                                if parsed_dt is not None:
+                                    pub_date = parsed_dt
+
+                            p = self._process_meta(name, weight, title, link, pub_date, summary, content=content)
+                            if p:
+                                items.append(p)
+                        if items:
+                            _record(len(items), True, None)
+                            return items
+                except Exception as e:
+                    logger.warning(f"RSS/XML解析失败 {name}: {e}")
+
+            if not items and not parsed_as_json and not self._is_blocked_or_interstitial_content(text, str(url or "")):
+                logger.info(f"常规解析失败，尝试 AI 提取: {name}")
+                extracted_items = await ai_service.extract_news_info(text[:12000])
+                for item in extracted_items:
+                    raw_link = urljoin(str(url or ""), item.get("link") or "") if item.get("link") else ""
+                    p = self._process_meta(
+                        name, weight, item.get("title"), raw_link, datetime.now(), item.get("summary")
+                    )
+                    if p:
+                        items.append(p)
+
+            _record(len(items), bool(items), None if items else "未提取到新闻条目")
+            return items
 
         except (AIConfigurationError, AIServiceUnavailableError):
             raise
         except Exception as e:
-            logger.error(f"抓取异常 {name}: {e}")
-            _record(0, False, str(e))
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.error(f"抓取异常 {name}: {err_msg}")
+            _record(0, False, err_msg)
             return []
 
     async def fetch_all_sources(self) -> List[Dict[str, Any]]:
@@ -849,10 +896,7 @@ class CrawlerService:
 
         all_news: List[Dict[str, Any]] = []
 
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-        }
+        headers = self.feed_fetch_headers()
 
         connector = aiohttp.TCPConnector(limit=50, limit_per_host=3, ttl_dns_cache=300)
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:

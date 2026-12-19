@@ -2,7 +2,7 @@
 
 # TrendSonar
 
-Current Version: **v0.2.9**
+Current Version: **v0.2.10**
 
 TrendSonar is a web tool designed for news aggregation, event deduplication, topic tracking, public opinion reporting, and news agent Q&A. It continuously fetches content from configured news sources, leveraging Embedding, OpenAI-compatible LLMs, Crawl4AI/Playwright for content fetching and structured analysis, to cluster, summarize, categorize, perform sentiment analysis, extract keywords/entities, organize topics, and generate reports.
 
@@ -357,6 +357,7 @@ If you need to expand RSS or hot news sources, refer to:
 
 ## Changelog
 
+- **v0.2.10**: Fixed undefined `source_dist` variable breaking AI analysis during global report generation; switched RSS/JSON feed fetching and admin source testing to standard RSS reader headers with automatic single fallback retry to browser User-Agent on HTTP 403/404/406 to avoid Akamai/Cloudflare WAF false blocks, and improved empty-message exception logging.
 - **v0.2.9**: Full-stack security hardening, performance, and stability release: added admin auth guards on prompts/topic refresh/admin routes, IP rate limiting on public AI endpoints, global SSRF protection (`SSRF_ALLOWLIST`, `TRUSTED_PROXY_IPS`), site-wide DOMPurify XSS sanitization, and `POST /api/agent/chat`; refactored crawler session reuse & browser lifecycle (eliminating nested Chromium leaks), added source circuit breaker and composite DB indexes, and removed forced per-cycle restarts; unified AI JSON/bool parsing, tightened clustering/topic/search accuracy, modularized large frontend/backend files, and fixed admin source toggle persistence, modal ESC layering, and chart race conditions.
 - **v0.2.8**: Enhanced news agent capabilities, added web search, web content fetching, news image generation, and admin custom HTTP tools; optimized news source card management, health status display, AI connectivity testing, log viewing, topic candidate cluster discovery, and AI batch review parameters; strengthened report term analysis, topic trends, and news detail experience.
 - **v0.2.7**: Optimized news details, similar news retrieval, report interaction, and admin config experience.

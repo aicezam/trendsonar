@@ -1310,7 +1310,7 @@ class ReportService:
                         },
                         "charts": {
                             "sentiment_dist": sentiment_dist,
-                            "source": source_dist,
+                            "source": chart_source,
                         },
                     }
                     stats_summary = build_report_stats_summary(partial_report, sample_count=len(ai_rows))

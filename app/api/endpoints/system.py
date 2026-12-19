@@ -988,10 +988,7 @@ async def api_test_news_source(source: NewsSourcePayload, request: Request):
             "message": str(e),
             "health": source_health_service.get_status(key),
         }
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
+    headers = crawler_service.feed_fetch_headers()
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
             items = await crawler_service.fetch_and_parse(
