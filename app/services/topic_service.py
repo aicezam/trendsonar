@@ -10,6 +10,7 @@ from collections import defaultdict
 import numpy as np
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, check_db_connection
