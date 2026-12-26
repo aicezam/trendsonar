@@ -1,17 +1,19 @@
 """
-本文件用于实现全网抓取与解析逻辑，包括 RSS/HTML 解析、内容抓取与入库等流程。
+本文件用于实现全网新闻源抓取、正文抽取与入库流程。
+核心分层架构:
+1. 列表层：`aiohttp` 共享连接池 + `ETag / Last-Modified` 304 条件缓存 + 源健康熔断 + 精简 DOM 的 AI 兜底提取；
+2. 静态正文层：`curl_cffi`（模拟浏览器 TLS/JA3 指纹）+ `JSON-LD / SSR JSON -> Trafilatura -> BS4` 高精度正文抽取与质量闸门；
+3. 动态正文层：进程内单一复用 `PlaywrightBrowserPool`（懒启动、空闲回收、拦截图片/字体/样式、单次加载快慢双阶段提取）+ `DomainStrategyCache` 域名级路由缓存。
+
 主要类/对象:
 - `CrawlerService`: 抓取服务实现
 - `crawler_service`: 全局服务单例
 """
 
+from __future__ import annotations
+
 import asyncio
-import email.utils
-import inspect
 import json
-import logging
-import contextlib
-import io
 import re
 import time
 from datetime import datetime, timedelta
@@ -21,6 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 from bs4 import BeautifulSoup
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -32,6 +35,14 @@ from app.core.logger import setup_logger
 from app.models.news import News
 from app.services.admin_service import save_config_yaml_text
 from app.services.ai_service import ai_service
+from app.services.article_extractor import (
+    ExtractedArticle,
+    compact_html_for_ai_extraction,
+    extract_article_content,
+    is_blocked_or_interstitial_content,
+    normalize_article_text,
+)
+from app.services.browser_pool import browser_pool, domain_strategy_cache
 from app.services.concurrency_service import concurrency_service
 from app.services.source_health_service import source_health_service
 from app.utils.agent_web import ensure_public_web_url, read_limited_bytes, validate_http_url
@@ -48,129 +59,84 @@ logger = setup_logger("CrawlerService")
 
 MAX_SOURCE_FEED_BYTES = 5 * 1024 * 1024
 MAX_WEIBO_HTML_BYTES = 2 * 1024 * 1024
+MAX_LIGHT_HTML_BYTES = 2 * 1024 * 1024
+MIN_CONTENT_LENGTH = 50
+MAX_FEED_HTTP_CACHE_ENTRIES = 256
+
 TRACKING_QUERY_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "spm", "spm_id_from", "from", "from_source", "share_token", "vd_source",
     "fbclid", "gclid", "mc_cid", "mc_eid",
 }
-INTERSTITIAL_PATTERNS = (
-    "checking your browser",
-    "just a moment...",
-    "enable javascript and cookies to continue",
-    "attention required! | cloudflare",
-    "access denied",
-    "please verify you are a human",
-    "人机验证",
-    "请完成安全验证",
-    "请先登录后查看",
-    "登录后查看全文",
-    "您访问的页面不存在",
-    "抱歉，您访问的页面找不到了",
-)
-BLOCKED_URL_HINTS = ("/login", "/signin", "/captcha", "/verify", "passport.weibo.com", "/newlogin")
 
 DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
-
-ARTICLE_SELECTORS = (
-    "article",
-    "main",
-    "[role='main']",
-    ".article",
-    ".article-content",
-    ".article_content",
-    ".post-content",
-    ".post_content",
-    ".entry-content",
-    ".content",
-    ".main-content",
-    ".news-content",
-    ".rich_media_content",
-    "#article",
-    "#content",
-)
-
-CONTENT_DROP_SELECTORS = (
-    "script",
-    "style",
-    "noscript",
-    "svg",
-    "canvas",
-    "iframe",
-    "form",
-    "input",
-    "button",
-    "nav",
-    "header",
-    "footer",
-    "aside",
-    "menu",
-    ".nav",
-    ".navbar",
-    ".footer",
-    ".header",
-    ".sidebar",
-    ".advertisement",
-    ".ads",
-    ".share",
-    ".related",
-    ".recommend",
-    ".comment",
-)
-
-CRAWL4AI_EXCLUDED_TAGS = [
-    "script",
-    "style",
-    "noscript",
-    "svg",
-    "canvas",
-    "iframe",
-    "form",
-    "input",
-    "button",
-    "nav",
-    "header",
-    "footer",
-    "aside",
-]
-
-MAX_LIGHT_HTML_BYTES = 2 * 1024 * 1024
-MIN_CONTENT_LENGTH = 50
 
 
 class CrawlerService:
     """
     输入:
-    - `news_sources.json` 中的新闻源配置
+    - `news_sources.json` 中的新闻源配置或目标新闻 URL
 
     输出:
-    - 抓取到的新闻元信息列表，并入库为 `News` 记录
+    - 抓取到的新闻元信息列表、清洗后的新闻正文或入库后的 `News` 记录
 
     作用:
-    - 负责从 RSS/API/网页等来源抓取新闻，并将结果写入数据库
+    - 统一管理新闻源抓取（RSS/JSON/AI 兜底）、正文补抓（curl_cffi+Trafilatura -> 复用 Playwright）与去重入库。
     """
 
     def __init__(self) -> None:
-        """初始化新闻源配置文件名与共享 HTTP 会话句柄。"""
-
+        """初始化新闻源配置文件名、共享 HTTP/curl_cffi 会话句柄及源条件请求缓存。"""
         self.sources_file = "news_sources.json"
         self._http_session: Optional[aiohttp.ClientSession] = None
+        self._feed_session: Optional[aiohttp.ClientSession] = None
+        self._curl_session: Optional[CurlAsyncSession] = None
+        self._feed_http_cache: Dict[str, Dict[str, str]] = {}
 
     async def _get_http_session(self) -> aiohttp.ClientSession:
-        """复用带连接池与单域名并发上限的共享 aiohttp 会话，减少 TLS 握手与 socket 消耗。"""
+        """复用带连接池与单域名并发上限的共享 aiohttp 会话（用于微博及常规 HTTP 请求）。"""
         if self._http_session is None or self._http_session.closed:
             connector = aiohttp.TCPConnector(limit=50, limit_per_host=4, ttl_dns_cache=300)
             self._http_session = aiohttp.ClientSession(connector=connector, headers=self._default_headers())
         return self._http_session
 
+    async def _get_feed_session(self) -> aiohttp.ClientSession:
+        """复用专门面向 RSS/Atom/JSON 订阅源的 aiohttp 会话，减少每轮新建连接池开销。"""
+        if self._feed_session is None or self._feed_session.closed:
+            connector = aiohttp.TCPConnector(limit=50, limit_per_host=3, ttl_dns_cache=300)
+            self._feed_session = aiohttp.ClientSession(connector=connector, headers=self.feed_fetch_headers())
+        return self._feed_session
+
+    async def _get_curl_session(self) -> CurlAsyncSession:
+        """复用模拟真实 Chrome TLS/JA3 指纹的 curl_cffi 异步会话，提升静态正文直取成功率。"""
+        if self._curl_session is None:
+            self._curl_session = CurlAsyncSession(impersonate="chrome", max_clients=20)
+        return self._curl_session
+
     async def close_http_session(self) -> None:
-        """应用退出时优雅关闭共享 HTTP 会话。"""
-        if self._http_session is not None and not self._http_session.closed:
-            await self._http_session.close()
-        self._http_session = None
+        """关闭全部 HTTP 客户端会话。"""
+        for attr in ("_http_session", "_feed_session"):
+            sess = getattr(self, attr, None)
+            if sess is not None and not sess.closed:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        if self._curl_session is not None:
+            try:
+                await self._curl_session.close()
+            except Exception:
+                pass
+            self._curl_session = None
+
+    async def close(self) -> None:
+        """应用退出时统一关闭全部网络会话与复用 Playwright 浏览器池。"""
+        await self.close_http_session()
+        await browser_pool.close()
 
     def _default_headers(self, **overrides: str) -> Dict[str, str]:
         headers = dict(DEFAULT_HEADERS)
@@ -186,7 +152,7 @@ class CrawlerService:
         - 面向 RSS/Atom/JSON 订阅源的标准请求头字典
 
         作用:
-        - 使用诚实的订阅客户端 UA 与 XML/JSON Accept 头，避免伪装 Chrome UA 却无浏览器 TLS 指纹时被 Akamai/Cloudflare WAF 误拦（如 403/假 404）。
+        - 使用诚实的订阅客户端 UA 与 XML/JSON Accept 头，避免无浏览器 TLS 指纹伪装 Chrome UA 时被 WAF 误拦。
         """
         current = get_settings()
         ua = f"{current.APP_NAME}/{current.VERSION} (+https://github.com/aicezam/trendsonar)"
@@ -264,44 +230,15 @@ class CrawlerService:
 
     def _is_blocked_or_interstitial_content(self, text: Optional[str], final_url: str = "") -> bool:
         """检测 Cloudflare 挑战页、验证码、登录墙或软 404，防止垃圾拦截文案当作正文入库。"""
-        lower_url = (final_url or "").lower()
-        if any(hint in lower_url for hint in BLOCKED_URL_HINTS):
-            return True
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return True
-        lower_text = cleaned.lower()
-        if len(cleaned) < 600 and any(pat in lower_text for pat in INTERSTITIAL_PATTERNS):
-            return True
-        return False
+        return is_blocked_or_interstitial_content(text, final_url)
 
     def _content_min_length(self) -> int:
-        """
-        输入:
-        - 无
-
-        输出:
-        - 当前配置下可接受的正文最小长度
-
-        作用:
-        - 允许线上按站点特性调低动态页短文本的有效阈值，避免过早判空。
-        """
-
-        return max(10, int(getattr(settings, "CRAWLER_CONTENT_MIN_LENGTH", MIN_CONTENT_LENGTH) or MIN_CONTENT_LENGTH))
+        """读取当前配置下可接受的正文最小长度阈值。"""
+        return max(10, int(getattr(get_settings(), "CRAWLER_CONTENT_MIN_LENGTH", MIN_CONTENT_LENGTH) or MIN_CONTENT_LENGTH))
 
     def _source_fetch_timeout(self) -> aiohttp.ClientTimeout:
-        """
-        输入:
-        - 无
-
-        输出:
-        - 新闻源列表请求超时配置
-
-        作用:
-        - 新闻源聚合接口和 RSSHub 可能响应较慢，使用统一配置避免固定 20 秒导致误判抓取失败。
-        """
-
-        timeout_seconds = max(20.0, float(getattr(settings, "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0))
+        """返回新闻源列表请求超时配置。"""
+        timeout_seconds = max(20.0, float(getattr(get_settings(), "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0))
         return aiohttp.ClientTimeout(total=timeout_seconds)
 
     def _normalize_content_text(
@@ -312,45 +249,85 @@ class CrawlerService:
     ) -> Optional[str]:
         if min_length is None:
             min_length = self._content_min_length()
-        cleaned = clean_html_tags(text)
-        cleaned = re.sub(r"(\S)\s+([，。！？；：、）】》])", r"\1\2", cleaned)
-        cleaned = re.sub(r"([（【《])\s+(\S)", r"\1\2", cleaned)
-        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-        if len(cleaned) < min_length:
-            return None
-        return cleaned[:max_length]
+        return normalize_article_text(text, max_length=max_length, min_length=min_length)
 
-    def _extract_article_text(self, html: str) -> Optional[str]:
-        soup = BeautifulSoup(html, "html.parser")
+    def _extract_article_text(self, html: str, url: str = "") -> Optional[str]:
+        """统一使用 JSON-LD/SSR -> Trafilatura -> BS4 语义兜底管线抽取正文。"""
+        extracted = extract_article_content(html, url=url, min_length=self._content_min_length())
+        return extracted.text if extracted is not None else None
 
-        for selector in CONTENT_DROP_SELECTORS:
-            for tag in soup.select(selector):
-                tag.decompose()
+    async def _fetch_light_bytes_curl(
+        self,
+        target_url: str,
+        *,
+        enforce_public_url: bool = False,
+        timeout_seconds: float = 12.0,
+    ) -> Optional[tuple[bytes, str, str]]:
+        """
+        输入:
+        - `target_url`: 已校验 http/https 的目标地址
+        - `enforce_public_url`: 是否在每一跳重定向强制做公网 SSRF 校验
+        - `timeout_seconds`: 单次请求超时秒数
 
-        candidates = []
-        seen = set()
-        for selector in ARTICLE_SELECTORS:
-            for node in soup.select(selector):
-                node_id = id(node)
-                if node_id in seen:
+        输出:
+        - `(body_bytes, content_type, final_url)`；失败、非 200 或超限返回 None
+
+        作用:
+        - 使用 `curl_cffi` 模拟真实 Chrome TLS 指纹流式抓取 HTML，绕过多数基础 WAF 403 且严格限制响应体大小防 OOM。
+        """
+        current_url = target_url
+        session = await self._get_curl_session()
+        headers = {
+            "Accept": DEFAULT_HEADERS["Accept"],
+            "Accept-Language": DEFAULT_HEADERS["Accept-Language"],
+        }
+
+        for _ in range(5):
+            resp = await session.get(
+                current_url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=max(4.0, timeout_seconds),
+                stream=True,
+            )
+            try:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("Location") or resp.headers.get("location")
+                    if not location:
+                        return None
+                    next_url = validate_http_url(urljoin(current_url, str(location)))
+                    if enforce_public_url:
+                        next_url = await ensure_public_web_url(next_url)
+                    current_url = next_url
                     continue
-                seen.add(node_id)
-                text = node.get_text(separator="\n", strip=True)
-                text_len = len(clean_html_tags(text))
-                if text_len >= MIN_CONTENT_LENGTH:
-                    candidates.append((text_len, text))
 
-        if not candidates and soup.body:
-            text = soup.body.get_text(separator="\n", strip=True)
-            text_len = len(clean_html_tags(text))
-            if text_len >= MIN_CONTENT_LENGTH:
-                candidates.append((text_len, text))
+                if status != 200:
+                    return None
 
-        if not candidates:
-            return None
+                content_type = str(resp.headers.get("Content-Type") or resp.headers.get("content-type") or "")
+                if content_type and not any(t in content_type.lower() for t in ("html", "xml", "text", "json")):
+                    return None
 
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        return self._normalize_content_text(candidates[0][1])
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_content():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_LIGHT_HTML_BYTES:
+                        logger.debug(f"   ⚠️ [轻量抓取] 页面过大，回退浏览器: {current_url}")
+                        return None
+                    chunks.append(chunk)
+
+                final_url = str(getattr(resp, "url", "") or current_url)
+                return b"".join(chunks), content_type, final_url
+            finally:
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
+        return None
 
     async def crawl_content_light(
         self,
@@ -360,259 +337,51 @@ class CrawlerService:
         timeout_seconds: float = 12.0,
     ) -> Optional[str]:
         """
-        以 HTTP + HTML 解析方式优先抓正文，避免大多数静态新闻页启动浏览器；
-        开启 `enforce_public_url` 时手工逐跳校验重定向目标 IP，防止 302 SSRF 绕过。
+        输入:
+        - `target_url`: 新闻文章 URL
+        - `enforce_public_url`: 是否强制校验公网 IP 防 SSRF
+        - `timeout_seconds`: 超时秒数
+
+        输出:
+        - 清洗后的正文文本；未命中、被拦截或失败返回 None
+
+        作用:
+        - 优先使用 `curl_cffi`（Chrome TLS 指纹）抓 HTML 并交由 `JSON-LD/SSR -> Trafilatura -> BS4` 抽取正文，
+          将绝大多数静态新闻拦截在浏览器层之外，大幅节省 CPU/内存并提高抽取准确率。
         """
         try:
             current_url = validate_http_url(target_url)
             if enforce_public_url:
                 current_url = await ensure_public_web_url(current_url)
 
-            session = await self._get_http_session()
-            timeout = aiohttp.ClientTimeout(total=max(4.0, timeout_seconds), sock_connect=6.0, sock_read=10.0)
+            fetched = await self._fetch_light_bytes_curl(
+                current_url,
+                enforce_public_url=enforce_public_url,
+                timeout_seconds=timeout_seconds,
+            )
+            if fetched is None:
+                return None
 
-            for _ in range(5):
-                async with session.get(current_url, allow_redirects=False, timeout=timeout) as resp:
-                    if resp.status in {301, 302, 303, 307, 308}:
-                        location = resp.headers.get("Location")
-                        if not location:
-                            return None
-                        next_url = validate_http_url(urljoin(current_url, location))
-                        if enforce_public_url:
-                            next_url = await ensure_public_web_url(next_url)
-                        current_url = next_url
-                        continue
-
-                    if resp.status != 200:
-                        return None
-
-                    content_type = resp.headers.get("Content-Type", "")
-                    if content_type and not any(t in content_type.lower() for t in ("html", "xml", "text")):
-                        return None
-
-                    body = await read_limited_bytes(resp, MAX_LIGHT_HTML_BYTES + 1)
-                    if len(body) > MAX_LIGHT_HTML_BYTES:
-                        logger.debug(f"   ⚠️ [轻量抓取] 页面过大，回退浏览器: {current_url}")
-                        return None
-
-                    html = self._decode_response_body(body, content_type)
-                    extracted = self._extract_article_text(html)
-                    if self._is_blocked_or_interstitial_content(extracted, str(resp.url)):
-                        logger.debug(f"   ⚠️ [轻量抓取] 命中拦截页/登录墙，跳过正文: {current_url}")
-                        return None
-                    return extracted
-            return None
+            body, content_type, final_url = fetched
+            html = self._decode_response_body(body, content_type)
+            extracted = extract_article_content(html, url=final_url, min_length=self._content_min_length())
+            if extracted is None:
+                return None
+            logger.debug(f"   ⚡ [静态直取:{extracted.method}] 命中正文 ({len(extracted.text)}字): {final_url}")
+            return extracted.text
         except Exception as e:
             logger.debug(f"   ⚠️ [轻量抓取] 失败，回退浏览器: {target_url} ({e})")
             return None
 
-    def _make_browser_config(self):
-        from crawl4ai import BrowserConfig
-
-        current_settings = get_settings()
-        log_level = getattr(logging, (current_settings.LOG_LEVEL or "").upper(), logging.INFO)
-        is_verbose = log_level == logging.DEBUG
-        return self._build_supported_config(
-            BrowserConfig,
-            {
-                "headless": True,
-                "verbose": is_verbose,
-                "text_mode": True,
-                "light_mode": True,
-            },
-        )
-
-    def _browser_page_timeout_ms(self, wait_seconds: float = 0.0, *, remaining_seconds: Optional[float] = None) -> int:
-        """让每个抓取阶段的导航超时受总预算约束，避免四阶段串行超时触发外层强制取消泄漏 Chromium。"""
-
-        current_settings = get_settings()
-        configured_timeout = max(8000, int(getattr(current_settings, "CRAWLER_PAGE_TIMEOUT_MS", 60000) or 60000))
-        fetch_timeout = float(getattr(current_settings, "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0)
-        budget = remaining_seconds if remaining_seconds is not None else min(fetch_timeout, 20.0)
-        if budget <= 0:
-            return 5000
-
-        reserved_seconds = max(2.0, wait_seconds + 2.0)
-        capped_seconds = max(4.0, budget - reserved_seconds)
-        return min(configured_timeout, int(capped_seconds * 1000))
-
-    def _make_run_config(self, *, dynamic_wait: bool = False, remaining_seconds: Optional[float] = None):
-        """构造当前 crawl4ai 版本支持的运行配置（启用正文剪枝过滤器）。"""
-
-        from crawl4ai import CacheMode, CrawlerRunConfig
-
-        current_settings = get_settings()
-        log_level = getattr(logging, (current_settings.LOG_LEVEL or "").upper(), logging.INFO)
-        is_verbose = log_level == logging.DEBUG
-        fast_wait = max(0.0, float(getattr(current_settings, "CRAWLER_FAST_WAIT_SECONDS", 1.5) or 0.0))
-        dynamic_wait_seconds = max(fast_wait, float(getattr(current_settings, "CRAWLER_DYNAMIC_WAIT_SECONDS", 6.0) or 6.0))
-        wait_seconds = min(dynamic_wait_seconds, 4.0) if dynamic_wait else fast_wait
-        page_timeout = self._browser_page_timeout_ms(wait_seconds, remaining_seconds=remaining_seconds)
-
-        extra_cfg: Dict[str, Any] = {}
-        try:
-            from crawl4ai.content_filter_strategy import PruningContentFilter
-            from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
-
-            extra_cfg["markdown_generator"] = DefaultMarkdownGenerator(
-                content_filter=PruningContentFilter(threshold=0.45, threshold_type="fixed", min_word_threshold=10)
-            )
-        except Exception:
-            pass
-
-        return self._build_supported_config(
-            CrawlerRunConfig,
-            {
-                "cache_mode": CacheMode.BYPASS,
-                "verbose": is_verbose,
-                "only_text": True,
-                "excluded_tags": CRAWL4AI_EXCLUDED_TAGS,
-                "remove_forms": True,
-                "exclude_external_images": True,
-                "exclude_all_images": True,
-                "exclude_external_links": True,
-                "exclude_social_media_links": True,
-                "wait_until": "domcontentloaded",
-                "page_timeout": page_timeout,
-                "delay_before_return_html": wait_seconds,
-                "scan_full_page": dynamic_wait,
-                "wait_for_images": False,
-                "screenshot": False,
-                "pdf": False,
-                **extra_cfg,
-            },
-        )
-
-    def _extract_crawl4ai_markdown(self, result, *, min_length: Optional[int] = None) -> Optional[str]:
-        if not result or not result.markdown:
-            return None
-        final_url = str(getattr(result, "url", "") or "")
-        candidate_text = None
-        if hasattr(result.markdown, "fit_markdown") and getattr(result.markdown, "fit_markdown", None):
-            candidate_text = self._normalize_content_text(result.markdown.fit_markdown, min_length=min_length)
-        if not candidate_text and hasattr(result.markdown, "raw_markdown"):
-            candidate_text = self._normalize_content_text(result.markdown.raw_markdown, min_length=min_length)
-        if not candidate_text and isinstance(result.markdown, str):
-            candidate_text = self._normalize_content_text(result.markdown, min_length=min_length)
-        if candidate_text and self._is_blocked_or_interstitial_content(candidate_text, final_url):
-            return None
-        return candidate_text
-
-    async def _crawl_content_with_playwright(
-        self,
-        target_url: str,
-        *,
-        enforce_public_url: bool = False,
-        remaining_seconds: Optional[float] = None,
-    ) -> Optional[str]:
-        """Playwright 兜底抓取路径，使用隔离清理和 `asyncio.shield` 防止异常/取消时泄漏 Chromium 进程。"""
-
-        try:
-            safe_url = validate_http_url(target_url)
-            if enforce_public_url:
-                safe_url = await ensure_public_web_url(safe_url)
-
-            from playwright.async_api import async_playwright
-
-            current_settings = get_settings()
-            wait_seconds = min(
-                4.0,
-                max(1.0, float(getattr(current_settings, "CRAWLER_DYNAMIC_WAIT_SECONDS", 6.0) or 6.0)),
-            )
-            timeout_ms = self._browser_page_timeout_ms(wait_seconds, remaining_seconds=remaining_seconds)
-
-            async with async_playwright() as playwright:
-                browser = None
-                context = None
-                try:
-                    browser = await playwright.chromium.launch(headless=True)
-                    context = await browser.new_context(
-                        user_agent=DEFAULT_HEADERS["User-Agent"],
-                        locale="zh-CN",
-                        extra_http_headers={
-                            "Accept": DEFAULT_HEADERS["Accept"],
-                            "Accept-Language": DEFAULT_HEADERS["Accept-Language"],
-                        },
-                    )
-                    page = await context.new_page()
-                    if enforce_public_url:
-                        async def _guard_route(route):
-                            req_url = route.request.url
-                            try:
-                                await ensure_public_web_url(req_url)
-                                await route.continue_()
-                            except Exception:
-                                await route.abort("blockedbyclient")
-
-                        await page.route("**/*", _guard_route)
-
-                    await page.goto(safe_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    await page.wait_for_timeout(int(wait_seconds * 1000))
-                    html = await page.content()
-                    extracted = self._extract_article_text(html)
-                    if self._is_blocked_or_interstitial_content(extracted, page.url):
-                        return None
-                    return extracted
-                finally:
-                    if context is not None:
-                        try:
-                            await asyncio.shield(asyncio.wait_for(context.close(), timeout=5.0))
-                        except Exception:
-                            pass
-                    if browser is not None:
-                        try:
-                            await asyncio.shield(asyncio.wait_for(browser.close(), timeout=5.0))
-                        except Exception:
-                            pass
-        except Exception as e:
-            logger.debug(f"   ⚠️ [Playwright兜底] 抓取失败: {target_url} ({e})")
-            return None
-
-    def _build_supported_config(self, config_cls, values: Dict[str, Any]):
-        """
-        Crawl4AI 配置项在不同版本间会变化，只传当前构造器支持的参数。
-        """
-        try:
-            signature = inspect.signature(config_cls)
-            accepts_kwargs = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in signature.parameters.values()
-            )
-            if not accepts_kwargs:
-                values = {k: v for k, v in values.items() if k in signature.parameters}
-        except (TypeError, ValueError):
-            pass
-        return config_cls(**values)
-
     def _get_sources_path_candidates(self) -> List[Path]:
-        """
-        输入:
-        - 无
-
-        输出:
-        - 可能的新闻源配置文件路径列表（按优先级）
-
-        作用:
-        - 兼容 `data/` 与项目根目录两种放置方式
-        """
-
+        """兼容 `data/` 与项目根目录两种新闻源配置放置方式。"""
         return [
             BASE_DIR / "data" / self.sources_file,
             BASE_DIR / self.sources_file,
         ]
 
     def load_sources(self) -> List[Dict[str, Any]]:
-        """
-        输入:
-        - 无
-
-        输出:
-        - 新闻源配置列表（每项包含 name/weight/address）
-
-        作用:
-        - 从配置文件读取新闻源，为抓取流程提供输入
-        """
-
+        """从配置文件读取新闻源列表（每项包含 name/weight/address/enabled）。"""
         try:
             path = None
             for candidate in self._get_sources_path_candidates():
@@ -631,22 +400,9 @@ class CrawlerService:
             return []
 
     def _clean_summary(self, summary: Optional[str]) -> Optional[str]:
-        """
-        输入:
-        - `summary`: 原始摘要（可能包含 HTML）
-
-        输出:
-        - 清洗后的摘要
-
-        作用:
-        - 移除无法访问的内部图片链接
-        """
         if not summary:
             return summary
-            
-        # 优先使用 clean_html_tags 进行彻底清洗
         return clean_html_tags(summary)
-
 
     def _process_meta(
         self,
@@ -660,25 +416,7 @@ class CrawlerService:
         heat: Optional[float] = None,
         original_url: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """
-        输入:
-        - `source_name`: 来源名称
-        - `weight`: 来源权重
-        - `title`: 标题
-        - `url`: 链接
-        - `pub_date`: 发布时间
-        - `summary`: 摘要（可选）
-        - `content`: 可直接作为正文素材的内容（可选）
-        - `heat`: 条目级热度（可选）
-        - `original_url`: 来源原始链接（可选）
-
-        输出:
-        - 清洗后的新闻元信息字典；不合规时返回 None
-
-        作用:
-        - 统一做空值、域名黑名单过滤与字段标准化
-        """
-
+        """统一做空值、域名黑名单过滤、URL 规范化与发布时间字段标准化。"""
         cleaned_title = clean_html_tags(str(title or "")).strip()
         if not url or not cleaned_title:
             return None
@@ -692,7 +430,6 @@ class CrawlerService:
             if d and (parsed_host == d or parsed_host.endswith("." + d)):
                 return None
 
-        # 清洗来源自带文本中的坏链与双重转义 HTML
         cleaned_summary = self._clean_summary(summary)
         cleaned_content = self._clean_summary(content)
         normalized_orig = self._normalize_news_url(original_url) or normalized_url
@@ -715,6 +452,19 @@ class CrawlerService:
             "original_url": normalized_orig,
         }
 
+    def _remember_feed_http_cache(self, url: str, headers: Any) -> None:
+        """缓存新闻源响应的 ETag / Last-Modified，用于下一轮条件请求跳过未更新源。"""
+        if not url or not headers:
+            return
+        etag = str(headers.get("ETag") or headers.get("etag") or "").strip()
+        last_mod = str(headers.get("Last-Modified") or headers.get("last-modified") or "").strip()
+        if not etag and not last_mod:
+            return
+        if len(self._feed_http_cache) >= MAX_FEED_HTTP_CACHE_ENTRIES and url not in self._feed_http_cache:
+            oldest_key = next(iter(self._feed_http_cache))
+            self._feed_http_cache.pop(oldest_key, None)
+        self._feed_http_cache[url] = {"etag": etag, "last_modified": last_mod}
+
     async def fetch_and_parse(
         self,
         session: aiohttp.ClientSession,
@@ -723,8 +473,19 @@ class CrawlerService:
         *,
         record_health: bool = True,
     ) -> List[Dict[str, Any]]:
-        """兼容 JSON API、RSS/XML 与 AI 兜底解析；支持 `record_health=False` 避免测试污染生产健康状态。"""
+        """
+        输入:
+        - `session`: aiohttp 会话
+        - `source`: 新闻源配置字典
+        - `prefix`: 日志序号前缀
+        - `record_health`: 是否记录健康状态并启用 HTTP 304 条件缓存（测试源时传 False 强制拉取）
 
+        输出:
+        - 标准化后的新闻元信息列表
+
+        作用:
+        - 兼容 JSON API、RSS/XML 与 DOM 瘦身后的 AI 兜底解析；支持 ETag/Last-Modified 304 跳过未变化订阅源。
+        """
         url = source.get("address")
         name = source.get("name")
         weight = source.get("weight", 1.0)
@@ -748,11 +509,30 @@ class CrawlerService:
             status_code = 0
             content_type = ""
             raw_bytes = b""
+            resp_headers: Any = None
 
-            async with session.get(url, timeout=timeout) as resp:
+            cond_headers: Dict[str, str] = {}
+            if record_health and url:
+                cached_meta = self._feed_http_cache.get(str(url))
+                if cached_meta:
+                    if cached_meta.get("etag"):
+                        cond_headers["If-None-Match"] = cached_meta["etag"]
+                    if cached_meta.get("last_modified"):
+                        cond_headers["If-Modified-Since"] = cached_meta["last_modified"]
+
+            get_kwargs: Dict[str, Any] = {"timeout": timeout}
+            if cond_headers:
+                get_kwargs["headers"] = cond_headers
+
+            async with session.get(url, **get_kwargs) as resp:
                 status_code = resp.status
+                resp_headers = getattr(resp, "headers", None)
+                if status_code == 304:
+                    logger.debug(f"{log_prefix} ♻️ 新闻源未更新 (304 Not Modified): {name}")
+                    _record(0, True, None)
+                    return []
                 if status_code == 200:
-                    content_type = resp.headers.get("Content-Type", "").lower()
+                    content_type = (resp_headers.get("Content-Type", "") if resp_headers else "").lower()
                     raw_bytes = await read_limited_bytes(resp, MAX_SOURCE_FEED_BYTES)
 
             # 对部分依赖特定 UA 的站点，在 403/404/406 时用备选 UA profile 单次回退重试
@@ -760,8 +540,9 @@ class CrawlerService:
                 alt_headers = self._alternate_feed_headers(session)
                 async with session.get(url, timeout=timeout, headers=alt_headers) as retry_resp:
                     status_code = retry_resp.status
+                    resp_headers = getattr(retry_resp, "headers", None)
                     if status_code == 200:
-                        content_type = retry_resp.headers.get("Content-Type", "").lower()
+                        content_type = (resp_headers.get("Content-Type", "") if resp_headers else "").lower()
                         raw_bytes = await read_limited_bytes(retry_resp, MAX_SOURCE_FEED_BYTES)
 
             if status_code != 200:
@@ -769,9 +550,12 @@ class CrawlerService:
                 _record(0, False, f"HTTP {status_code}")
                 return []
 
+            if record_health and url and resp_headers:
+                self._remember_feed_http_cache(str(url), resp_headers)
+
             text = self._decode_response_body(raw_bytes, content_type)
 
-            items = []
+            items: List[Dict[str, Any]] = []
             parsed_as_json = False
 
             if "json" in content_type or text.lstrip().startswith(("{", "[")):
@@ -823,7 +607,7 @@ class CrawlerService:
                             link = ""
                             link_elems = item.find_all("link")
                             for le in link_elems:
-                                rel = (le.get("rel") or "")
+                                rel = le.get("rel") or ""
                                 if isinstance(rel, list):
                                     rel = " ".join(rel)
                                 href = (le.get("href") or "").strip()
@@ -865,7 +649,8 @@ class CrawlerService:
 
             if not items and not parsed_as_json and not self._is_blocked_or_interstitial_content(text, str(url or "")):
                 logger.info(f"常规解析失败，尝试 AI 提取: {name}")
-                extracted_items = await ai_service.extract_news_info(text[:12000])
+                compact_payload = compact_html_for_ai_extraction(text, max_chars=12000)
+                extracted_items = await ai_service.extract_news_info(compact_payload)
                 for item in extracted_items:
                     raw_link = urljoin(str(url or ""), item.get("link") or "") if item.get("link") else ""
                     p = self._process_meta(
@@ -886,8 +671,7 @@ class CrawlerService:
             return []
 
     async def fetch_all_sources(self) -> List[Dict[str, Any]]:
-        """并发抓取配置源；跳过熔断冷却源、限制单域名并发并隔离单源异常。"""
-
+        """复用共享订阅源连接池并发抓取配置源；跳过熔断冷却源并隔离单源异常。"""
         logger.info("🕷️ 开始全网抓取 (基于配置源)...")
         sources = self.load_sources()
         if not sources:
@@ -895,52 +679,36 @@ class CrawlerService:
             return []
 
         all_news: List[Dict[str, Any]] = []
+        session = await self._get_feed_session()
+        enabled_sources = [src for src in sources if src.get("enabled", True)]
+        total_sources = len(enabled_sources)
 
-        headers = self.feed_fetch_headers()
+        async def fetch_wrapper(idx: int, src: Dict[str, Any]):
+            src_key = str(src.get("address") or src.get("name") or "")
+            skip, cooldown_until = source_health_service.should_skip_source(src_key)
+            if skip:
+                logger.info(f"   ⏭️ ({idx}/{total_sources}) 跳过冷却中新闻源: {src.get('name')} (至 {cooldown_until})")
+                return []
+            return await self.fetch_and_parse(session, src, prefix=f"({idx}/{total_sources})")
 
-        connector = aiohttp.TCPConnector(limit=50, limit_per_host=3, ttl_dns_cache=300)
-        async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-            tasks = []
-            enabled_sources = [src for src in sources if src.get("enabled", True)]
-            total_sources = len(enabled_sources)
-
-            async def fetch_wrapper(idx: int, src: Dict[str, Any]):
-                src_key = str(src.get("address") or src.get("name") or "")
-                skip, cooldown_until = source_health_service.should_skip_source(src_key)
-                if skip:
-                    logger.info(f"   ⏭️ ({idx}/{total_sources}) 跳过冷却中新闻源: {src.get('name')} (至 {cooldown_until})")
-                    return []
-                return await self.fetch_and_parse(session, src, prefix=f"({idx}/{total_sources})")
-
-            for i, src in enumerate(enabled_sources, 1):
-                tasks.append(fetch_wrapper(i, src))
-
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for idx, res in enumerate(results):
-                if isinstance(res, Exception):
-                    src_name = enabled_sources[idx].get("name") if idx < len(enabled_sources) else "未知源"
-                    logger.warning(f"   ⚠️ 新闻源抓取异常已隔离 ({src_name}): {res}")
-                    continue
-                all_news.extend(res)
+        tasks = [fetch_wrapper(i, src) for i, src in enumerate(enabled_sources, 1)]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for idx, res in enumerate(results):
+            if isinstance(res, Exception):
+                src_name = enabled_sources[idx].get("name") if idx < len(enabled_sources) else "未知源"
+                logger.warning(f"   ⚠️ 新闻源抓取异常已隔离 ({src_name}): {res}")
+                continue
+            all_news.extend(res)
 
         return all_news
 
     async def save_raw_news(self, news_list: List[Dict[str, Any]]) -> None:
-        """
-        输入:
-        - `news_list`: 抓取到的新闻元信息列表
-
-        输出:
-        - 无
-
-        作用:
-        - 按关键词过滤/去重后，将新闻写入数据库，并保证 URL 唯一
-        """
-
+        """按关键词过滤/去重后，将新闻写入数据库，并保证 URL 唯一。"""
         if not news_list:
             return
 
-        follow_keywords = settings.FOLLOW_KEYWORDS
+        current_settings = get_settings()
+        follow_keywords = current_settings.FOLLOW_KEYWORDS
         final_list = news_list
 
         if follow_keywords:
@@ -974,7 +742,7 @@ class CrawlerService:
                             sims = np.dot(t_vec_norm, kw_vecs_norm.T)
                             max_sim = float(np.max(sims))
 
-                            if max_sim >= settings.FOLLOW_KEYWORDS_THRESHOLD:
+                            if max_sim >= current_settings.FOLLOW_KEYWORDS_THRESHOLD:
                                 filtered_list.append(item)
 
                         logger.info(f"✅ 过滤完成: {len(news_list)} -> {len(filtered_list)}")
@@ -1176,7 +944,6 @@ class CrawlerService:
 
     async def crawl_weibo_simple(self, session: aiohttp.ClientSession, url: str, retry: bool = True) -> Optional[str]:
         """以轻量方式抓取微博内容，严格限制跳转域与响应体大小，防止 Cookie 外泄与 OOM。"""
-
         if not self._is_weibo_url(url):
             return None
 
@@ -1223,7 +990,7 @@ class CrawlerService:
                         logger.warning("   ⚠️ [微博抓取] 触发访客/访问限制页面，请更新 WEIBO_COOKIE")
                         return None
 
-                    soup = BeautifulSoup(html, "html.parser")
+                    soup = BeautifulSoup(html, "lxml")
                     cards = soup.select("div.card-wrap")
                     content_list = []
 
@@ -1246,103 +1013,40 @@ class CrawlerService:
             logger.error(f"   ❌ [微博抓取] 异常: {e}")
             return None
 
-    @contextlib.asynccontextmanager
-    async def make_crawler(self):
-        """
-        创建并管理爬虫实例的生命周期，支持批量复用；
-        将 `yield` 置于初始化 `try...except` 之外，避免捕获调用方异常后触发二次 `yield` 的 RuntimeError。
-        """
-        crawler_cm = None
-        crawler = None
-        try:
-            from crawl4ai import AsyncWebCrawler
+    async def _fetch_with_browser_pool(
+        self,
+        safe_url: str,
+        *,
+        enforce_public_url: bool = False,
+        remaining_seconds: Optional[float] = None,
+    ) -> Optional[ExtractedArticle]:
+        """调用复用 Playwright 浏览器池在单次加载内完成快慢双阶段正文抽取。"""
+        return await browser_pool.fetch_article(
+            safe_url,
+            enforce_public_url=enforce_public_url,
+            remaining_seconds=remaining_seconds,
+            min_length=self._content_min_length(),
+        )
 
-            browser_conf = self._make_browser_config()
-            crawler_cm = AsyncWebCrawler(config=browser_conf)
-            crawler = await crawler_cm.__aenter__()
-        except Exception as e:
-            logger.error(f"❌ 爬虫初始化失败: {e}")
-            crawler = None
-            crawler_cm = None
-
-        try:
-            yield crawler
-        finally:
-            if crawler_cm is not None:
-                try:
-                    await asyncio.shield(asyncio.wait_for(crawler_cm.__aexit__(None, None, None), timeout=8.0))
-                except Exception:
-                    pass
-
-    async def crawl_content_with_instance(self, target_url: str, crawler, *, enforce_public_url: bool = False) -> Optional[str]:
-        """使用复用的爬虫实例抓取内容，并在入口强制校验 URL 协议与总超时预算。"""
-        if not crawler or enforce_public_url:
-            return await self.crawl_content(target_url, enforce_public_url=enforce_public_url)
-
-        async def do_crawl() -> Optional[str]:
-            try:
-                safe_url = validate_http_url(target_url)
-            except ValueError as e:
-                logger.warning(f"拒绝抓取非法 URL ({target_url}): {e}")
-                return None
-
-            logger.debug(f"抓取新闻 (复用实例): {safe_url}")
-
-            if self._is_weibo_url(safe_url):
-                try:
-                    session = await self._get_http_session()
-                    return await self.crawl_weibo_content(session, safe_url)
-                except Exception as e:
-                    logger.error(f"❌ 微博抓取失败: {e}")
-                    return None
-
-            total_budget = max(15.0, float(getattr(get_settings(), "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0) - 3.0)
-            deadline = time.monotonic() + total_budget
-
-            light_content = await self.crawl_content_light(safe_url, timeout_seconds=min(10.0, total_budget * 0.3))
-            if light_content:
-                return light_content
-
-            try:
-                rem = deadline - time.monotonic()
-                if rem > 5.0:
-                    run_conf = self._make_run_config(dynamic_wait=False, remaining_seconds=min(rem * 0.55, 16.0))
-                    result = await crawler.arun(url=safe_url, config=run_conf)
-                    content = self._extract_crawl4ai_markdown(result)
-                    if content:
-                        return content
-
-                rem_dyn = deadline - time.monotonic()
-                if rem_dyn > 6.0:
-                    logger.debug(f"   ⚠️ [浏览器抓取] 快速模式未获得正文，切换动态等待: {safe_url}")
-                    dynamic_run_conf = self._make_run_config(dynamic_wait=True, remaining_seconds=min(rem_dyn * 0.6, 15.0))
-                    dynamic_result = await crawler.arun(url=safe_url, config=dynamic_run_conf)
-                    content = self._extract_crawl4ai_markdown(dynamic_result)
-                    if content:
-                        return content
-            except Exception as e:
-                logger.error(f"❌ 抓取失败: {e}")
-
-            rem_pw = deadline - time.monotonic()
-            if rem_pw <= 4.0:
-                return None
-            logger.debug(f"   ⚠️ [浏览器抓取] crawl4ai 未获得正文，切换 Playwright 兜底: {safe_url}")
-            return await self._crawl_content_with_playwright(safe_url, remaining_seconds=rem_pw)
-
-        return await concurrency_service.run_crawler(do_crawl)
-
-    async def crawl_content(self, target_url: str, *, enforce_public_url: bool = False) -> Optional[str]:
+    async def crawl_content(
+        self,
+        target_url: str,
+        *,
+        enforce_public_url: bool = False,
+        bypass_strategy_cache: bool = False,
+    ) -> Optional[str]:
         """
         输入:
         - `target_url`: 目标页面 URL
         - `enforce_public_url`: 是否强制校验公网地址并拦截重定向/子请求 SSRF
+        - `bypass_strategy_cache`: 是否忽略域名冷却/路由缓存（用于手动或重试强制刷新）
 
         输出:
-        - 页面正文/Markdown 文本；失败返回 None
+        - 清洗后的正文文本；失败返回 None
 
         作用:
-        - 使用统一总超时预算串行执行 轻量 HTTP -> Crawl4AI -> Playwright 兜底，
-          确保释放 Crawl4AI 后再启动 Playwright（避免嵌套双 Chromium 泄漏），并在入口强制仅放行 http/https 协议。
+        - 统一编排「域名策略路由 -> curl_cffi+Trafilatura 静态直取 -> 复用 Playwright 单次加载双阶段提取」，
+          避免重复冷启双浏览器与无效反爬重试，降低资源消耗并提高抽取准确率。
         """
         async def do_crawl() -> Optional[str]:
             try:
@@ -1363,65 +1067,47 @@ class CrawlerService:
                     logger.error(f"❌ 微博抓取失败: {e}")
                     return None
 
-            total_budget = max(15.0, float(getattr(get_settings(), "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0) - 3.0)
+            strategy = "unknown" if bypass_strategy_cache else domain_strategy_cache.get_mode(safe_url)
+            if strategy == "blocked":
+                logger.debug(f"   ⏭️ [域名冷却] 跳过近期持续拦截域名: {safe_url}")
+                return None
+
+            total_budget = max(
+                15.0,
+                float(getattr(get_settings(), "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0) - 3.0,
+            )
             deadline = time.monotonic() + total_budget
 
-            light_budget = min(10.0, max(4.0, deadline - time.monotonic()))
-            light_content = await self.crawl_content_light(
-                safe_url,
-                enforce_public_url=enforce_public_url,
-                timeout_seconds=light_budget,
-            )
-            if light_content:
-                return light_content
-
-            if enforce_public_url:
-                rem = deadline - time.monotonic()
-                if rem <= 4.0:
-                    return None
-                return await self._crawl_content_with_playwright(
+            tried_http = False
+            if strategy != "browser_required":
+                tried_http = True
+                light_budget = min(12.0, max(4.0, deadline - time.monotonic()))
+                light_content = await self.crawl_content_light(
                     safe_url,
-                    enforce_public_url=True,
-                    remaining_seconds=rem,
+                    enforce_public_url=enforce_public_url,
+                    timeout_seconds=light_budget,
                 )
+                if light_content:
+                    domain_strategy_cache.record_http_success(safe_url)
+                    return light_content
+                domain_strategy_cache.record_http_miss(safe_url)
 
-            try:
-                from crawl4ai import AsyncWebCrawler
-
-                rem = deadline - time.monotonic()
-                if rem > 5.0:
-                    browser_conf = self._make_browser_config()
-                    run_conf = self._make_run_config(dynamic_wait=False, remaining_seconds=min(rem * 0.55, 16.0))
-
-                    async with AsyncWebCrawler(config=browser_conf) as crawler:
-                        result = await crawler.arun(url=safe_url, config=run_conf)
-                        content = self._extract_crawl4ai_markdown(result)
-                        if content:
-                            return content
-
-                        rem_after_fast = deadline - time.monotonic()
-                        if rem_after_fast > 6.0:
-                            logger.debug(f"   ⚠️ [浏览器抓取] 快速模式未获得正文，切换动态等待: {safe_url}")
-                            dynamic_run_conf = self._make_run_config(
-                                dynamic_wait=True,
-                                remaining_seconds=min(rem_after_fast * 0.6, 15.0),
-                            )
-                            dynamic_result = await crawler.arun(url=safe_url, config=dynamic_run_conf)
-                            content = self._extract_crawl4ai_markdown(dynamic_result)
-                            if content:
-                                return content
-            except Exception as e:
-                logger.error(f"❌ 抓取失败: {e}")
-
-            rem_pw = deadline - time.monotonic()
-            if rem_pw <= 4.0:
+            rem = deadline - time.monotonic()
+            if rem <= 3.5:
                 return None
-            logger.debug(f"   ⚠️ [浏览器抓取] crawl4ai 未获得正文，切换 Playwright 兜底: {safe_url}")
-            return await self._crawl_content_with_playwright(
+
+            article = await self._fetch_with_browser_pool(
                 safe_url,
                 enforce_public_url=enforce_public_url,
-                remaining_seconds=rem_pw,
+                remaining_seconds=rem,
             )
+            if article is not None:
+                domain_strategy_cache.record_browser_success(safe_url, after_http_miss=tried_http)
+                logger.debug(f"   🌐 [浏览器池:{article.method}] 命中正文 ({len(article.text)}字): {safe_url}")
+                return article.text
+
+            domain_strategy_cache.record_blocked_or_empty(safe_url)
+            return None
 
         return await concurrency_service.run_crawler(do_crawl)
 

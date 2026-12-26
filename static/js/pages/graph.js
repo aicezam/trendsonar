@@ -56,6 +56,9 @@
         rangeTabs: document.getElementById("graphRangeTabs"),
         refreshBtn: document.getElementById("graphRefreshBtn"),
         resetBtn: document.getElementById("graphResetBtn"),
+        zoomInBtn: document.getElementById("graphZoomInBtn"),
+        zoomOutBtn: document.getElementById("graphZoomOutBtn"),
+        zoomFitBtn: document.getElementById("graphZoomFitBtn"),
         category: document.getElementById("graphCategoryFilter"),
         region: document.getElementById("graphRegionFilter"),
         source: document.getElementById("graphSourceFilter"),
@@ -63,6 +66,7 @@
         searchBtn: document.getElementById("graphSearchBtn"),
         sidePanel: document.getElementById("graphSidePanel"),
         sideEmpty: document.getElementById("graphSideEmpty"),
+        hotList: document.getElementById("graphHotList"),
         sideContent: document.getElementById("graphSideContent"),
         nodeTitle: document.getElementById("graphNodeTitle"),
         nodeMetrics: document.getElementById("graphNodeMetrics"),
@@ -100,9 +104,22 @@
         return document.documentElement.getAttribute("data-theme") === "dark";
     }
 
-    // 将后端 color 映射为更深的标签描边色，保证标签在浅色画布上可读。
+    // 根据浅色/深色主题返回高可读性的标签色。
     function labelColor(color) {
-        const map = {
+        const key = String(color || "").toLowerCase();
+        if (isDarkTheme()) {
+            const darkMap = {
+                "#0f172a": "#eefcf7",
+                "#7c3aed": "#c4b5fd",
+                "#2563eb": "#93c5fd",
+                "#0891b2": "#67e8f9",
+                "#10b981": "#6ee7b7",
+                "#ef4444": "#fda4af",
+                "#64748b": "#cbd5e1"
+            };
+            return darkMap[key] || "#d7e7e0";
+        }
+        const lightMap = {
             "#0f172a": "#0f172a",
             "#7c3aed": "#6d28d9",
             "#2563eb": "#1d4ed8",
@@ -111,7 +128,7 @@
             "#ef4444": "#dc2626",
             "#64748b": "#334155"
         };
-        return map[String(color || "").toLowerCase()] || "#334155";
+        return lightMap[key] || "#334155";
     }
 
     // 把任意颜色(hex / rgb / rgba)转换为带指定透明度的 rgba。
@@ -151,15 +168,14 @@
         return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${opacity})`;
     }
 
-    // 默认(未选中)状态下边的颜色：保留关系色相，加适度透明度，
-    // 浅色模式略实、深色模式略透，既能看清又不喧宾夺主。
+    // 默认(未选中)状态下边的颜色：提升可见度，避免浅色画布上连线隐形。
     function defaultEdgeAlpha() {
-        return isDarkTheme() ? 0.3 : 0.42;
+        return isDarkTheme() ? 0.42 : 0.56;
     }
 
-    // 选中邻域之外的边：进一步淡化但仍保留关系色相，不直接隐藏也不刷白。
+    // 选中邻域之外的边：进一步淡化但仍保留关系色相。
     function dimEdgeAlpha() {
-        return isDarkTheme() ? 0.16 : 0.24;
+        return isDarkTheme() ? 0.16 : 0.22;
     }
 
     function currentFilters() {
@@ -274,11 +290,11 @@
             labelWeight: "700",
             labelSize: 12,
             labelColor: { attribute: "labelColor" },
-            defaultEdgeColor: "rgba(100, 116, 139, 0.42)",
+            defaultEdgeColor: "rgba(100, 116, 139, 0.52)",
             renderEdgeLabels: true,
             edgeLabelFont: "Microsoft YaHei, PingFang SC, Arial, sans-serif",
             edgeLabelSize: 10,
-            edgeLabelColor: { color: "#64748b" },
+            edgeLabelColor: { color: isDarkTheme() ? "#9cb3aa" : "#475569" },
             enableEdgeEvents: false,
             zIndex: true,
             nodeReducer,
@@ -487,6 +503,7 @@
         });
 
         updateMiniStats(payload.summary || {});
+        renderHotHubList();
         els.empty.classList.toggle("is-hidden", graph.order > 0);
         if (pinned && pinned.size) {
             // 展开：钉住已有节点(含中心点)，只让新邻居在周围散开。
@@ -533,8 +550,43 @@
         if (state.renderer) state.renderer.refresh();
     }
 
+    function renderHotHubList() {
+        if (!els.hotList || !state.graph) return;
+        const rows = [];
+        state.graph.forEachNode((id, attrs) => {
+            rows.push({
+                id,
+                label: attrs.label || id,
+                score: Number(attrs.heat_score || attrs.weight || state.graph.degree(id) || 0),
+                degree: state.graph.degree(id)
+            });
+        });
+        rows.sort((a, b) => (b.score - a.score) || (b.degree - a.degree));
+        const top = rows.slice(0, 10);
+        if (!top.length) {
+            els.hotList.innerHTML = `<div class="graph-muted">当前筛选下暂无节点</div>`;
+            return;
+        }
+        els.hotList.innerHTML = top.map(item => `
+            <button type="button" class="graph-hot-item" data-hot-term="${escapeHtml(item.id)}">
+                <span>${escapeHtml(item.label)}</span>
+                <span>关联 ${item.degree}</span>
+            </button>
+        `).join("");
+    }
+
+    function applyThemeToGraph() {
+        if (!state.graph || !state.renderer) return;
+        state.graph.forEachNode((id, attrs) => {
+            state.graph.setNodeAttribute(id, "labelColor", labelColor(attrs.color));
+        });
+        state.renderer.setSetting("edgeLabelColor", { color: isDarkTheme() ? "#9cb3aa" : "#475569" });
+        state.renderer.refresh();
+    }
+
     function nodeReducer(node, attrs) {
         const res = { ...attrs };
+        res.labelColor = labelColor(attrs.color);
         if (state.hovered === node) {
             res.highlighted = true;
             res.forceLabel = true;
@@ -571,9 +623,11 @@
         const type = attrs.relation_type || "cooccurrence";
         if (state.highlightEdges) {
             if (state.highlightEdges.has(edge)) {
-                res.color = relationColor(type, 0.85);
-                res.size = Math.max(Number(attrs.size || 1), 1.6);
-                res.forceLabel = Number(attrs.weight || 0) >= 3;
+                res.color = relationColor(type, 0.88);
+                res.size = Math.max(Number(attrs.size || 1), 1.8);
+                const cameraRatio = state.renderer ? state.renderer.getCamera().getState().ratio : 1;
+                res.label = (cameraRatio < 0.85 && Number(attrs.weight || 0) >= 3) ? (attrs.label || "") : "";
+                res.forceLabel = Boolean(res.label);
                 res.zIndex = 1;
             } else {
                 // 邻域之外的边：保留关系色相，进一步降透明度，仍然可见。
@@ -582,7 +636,7 @@
                 res.hidden = false;
             }
         } else {
-            // 默认状态：所有边都展示，使用带透明度的关系色。
+            // 默认状态：不渲染边文字，彻底避免“实体共现”文字与节点名称重叠。
             res.color = relationColor(type, defaultEdgeAlpha());
             res.label = "";
         }
@@ -983,6 +1037,33 @@
             clearHighlight();
             if (state.renderer) state.renderer.getCamera().animatedReset({ duration: 260 });
         });
+        if (els.zoomInBtn) {
+            els.zoomInBtn.addEventListener("click", () => {
+                if (state.renderer) state.renderer.getCamera().animatedZoom({ duration: 220, factor: 1.5 });
+            });
+        }
+        if (els.zoomOutBtn) {
+            els.zoomOutBtn.addEventListener("click", () => {
+                if (state.renderer) state.renderer.getCamera().animatedUnzoom({ duration: 220, factor: 1.5 });
+            });
+        }
+        if (els.zoomFitBtn) {
+            els.zoomFitBtn.addEventListener("click", () => {
+                if (state.renderer) state.renderer.getCamera().animatedReset({ duration: 240 });
+            });
+        }
+        if (els.hotList) {
+            els.hotList.addEventListener("click", (event) => {
+                const btn = event.target.closest("[data-hot-term]");
+                if (!btn) return;
+                const term = btn.dataset.hotTerm || "";
+                if (term) {
+                    selectNode(term);
+                    expandNode(term);
+                }
+            });
+        }
+        UI.onThemeChange(applyThemeToGraph);
         els.searchBtn.addEventListener("click", () => {
             const term = els.search.value.trim();
             if (!term) return;

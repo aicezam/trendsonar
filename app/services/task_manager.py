@@ -58,6 +58,7 @@ class TaskManager:
                 "finished_at": None,
                 "progress": "未启动",
                 "last_error": None,
+                "error_type": None,
             }
         return self._tasks[name]
 
@@ -70,6 +71,7 @@ class TaskManager:
             "finished_at": item["finished_at"].isoformat() if item.get("finished_at") else None,
             "progress": item.get("progress"),
             "last_error": item.get("last_error"),
+            "error_type": item.get("error_type"),
         }
 
     async def start(self, name: str, task_func: TaskCallable, *, progress: str = "运行中") -> Dict[str, Any]:
@@ -101,6 +103,7 @@ class TaskManager:
                     "finished_at": None,
                     "progress": progress,
                     "last_error": None,
+                    "error_type": None,
                 }
             )
 
@@ -117,6 +120,7 @@ class TaskManager:
                         "finished_at": datetime.now(),
                         "progress": "任务已取消",
                         "last_error": "任务被取消",
+                        "error_type": "CancelledError",
                     }
                 )
             logger.warning(f"⏹️ 后台任务已取消: {name}")
@@ -131,6 +135,7 @@ class TaskManager:
                         "finished_at": datetime.now(),
                         "progress": "执行失败",
                         "last_error": str(e),
+                        "error_type": type(e).__name__,
                     }
                 )
             logger.error(f"❌ 后台任务失败: {name}: {e}\n{traceback.format_exc()}")
@@ -147,6 +152,7 @@ class TaskManager:
                     "finished_at": datetime.now(),
                     "progress": "执行完成",
                     "last_error": None,
+                    "error_type": None,
                 }
             )
             logger.info(f"✅ 后台任务完成: {name}")
@@ -181,6 +187,7 @@ class TaskManager:
                     "finished_at": None,
                     "progress": progress,
                     "last_error": None,
+                    "error_type": None,
                 }
             )
 
@@ -198,6 +205,7 @@ class TaskManager:
                             "finished_at": datetime.now(),
                             "progress": "任务已取消",
                             "last_error": "任务被取消",
+                            "error_type": "CancelledError",
                         }
                     )
                 logger.warning(f"⏹️ 后台任务已取消: {name}")
@@ -212,6 +220,7 @@ class TaskManager:
                             "finished_at": datetime.now(),
                             "progress": "执行失败",
                             "last_error": str(e),
+                            "error_type": type(e).__name__,
                         }
                     )
                 logger.error(f"❌ 后台任务失败: {name}: {e}\n{traceback.format_exc()}")
@@ -228,6 +237,7 @@ class TaskManager:
                         "finished_at": datetime.now(),
                         "progress": "执行完成",
                         "last_error": None,
+                        "error_type": None,
                     }
                 )
             logger.info(f"✅ 后台任务完成: {name}")

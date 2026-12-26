@@ -1,4 +1,4 @@
-# 本文件用于清理容器内浏览器与 crawl4ai 残留进程，帮助正文补抓失败后的重试恢复。
+# 本文件用于清理容器内 Playwright/Chromium 浏览器残留进程，帮助正文补抓失败后的重试恢复。
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ logger = setup_logger("BrowserProcess")
 _LAST_CLEANUP_AT = 0.0
 _CLEANUP_LOCK = asyncio.Lock()
 _BROWSER_PROCESS_PATTERNS = (
-    "crawl4ai",
     "playwright",
     "chrome_crashpad",
     "chrome-linux",
@@ -197,7 +196,7 @@ async def cleanup_browser_processes(
     - 是否实际执行了清理
 
     作用:
-    - 在容器内杀掉浏览器/crawl4ai 残留进程，避免上一次导航超时污染下一次重试。
+    - 在容器内杀掉 Playwright/Chromium 浏览器残留进程，避免上一次导航超时污染下一次重试。
     """
 
     global _LAST_CLEANUP_AT
@@ -213,7 +212,7 @@ async def cleanup_browser_processes(
             return False
 
         _LAST_CLEANUP_AT = now
-        logger.warning(f"准备清理容器内浏览器/crawl4ai 残留进程: {reason}")
+        logger.warning(f"准备清理容器内浏览器残留进程: {reason}")
         killed_any = False
         pkill_available = True
         for pattern in patterns:
@@ -227,8 +226,8 @@ async def cleanup_browser_processes(
         if not pkill_available:
             killed_count = await _cleanup_processes_by_proc(patterns)
             killed_any = killed_count > 0
-            logger.info(f"/proc 回退清理完成，命中 {killed_count} 个浏览器/crawl4ai 进程")
+            logger.info(f"/proc 回退清理完成，命中 {killed_count} 个浏览器残留进程")
 
         await asyncio.sleep(1)
-        logger.info("浏览器/crawl4ai 残留进程清理完成" if killed_any else "未发现需要清理的浏览器/crawl4ai 残留进程")
+        logger.info("浏览器残留进程清理完成" if killed_any else "未发现需要清理的浏览器残留进程")
         return True

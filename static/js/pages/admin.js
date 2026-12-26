@@ -9,15 +9,10 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
     let sources = [];
     let sourcePreviewResults = {};
     let sourceContentTestResults = {};
-    let logsTimer = null;
     let activeTab = "config";
     let adminToolsCtrl = null;
-
-    // 日志懒加载状态。
-    let fullLogLines = [];
-    let renderedLimit = 200;
-    const LOG_PAGE_SIZE = 200;
-    let logSource = "realtime";
+    let adminLogsCtrl = null;
+    let activeConfigSectionIdx = 0;
 
     function initCodeEditor() {
         const editor = document.getElementById("configEditor");
@@ -51,14 +46,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         resizeEditors();
     }
 
-    function escapeHtml(text) {
-        return String(text || "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;");
-    }
+    const escapeHtml = UI.escapeHtml;
 
     function setAppNameFromConfig() {
         const newName = String(configData.APP_NAME || "").trim();
@@ -420,9 +408,10 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
 
     function renderConfigForm() {
         const root = document.getElementById("configForm");
+        const nav = document.getElementById("configSectionNav");
         if (!root) return;
-        root.innerHTML = CONFIG_SECTIONS.map((section) => `
-            <div class="config-section-card">
+        root.innerHTML = CONFIG_SECTIONS.map((section, idx) => `
+            <div class="config-section-card" id="cfgSection_${idx}" data-section-index="${idx}" data-section-title="${escapeHtml(section.title)}">
                 <div class="config-section-head">
                     <h4>${escapeHtml(section.title)}</h4>
                     <p>${section.descHtml || escapeHtml(section.desc)}</p>
@@ -432,41 +421,91 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
                 </div>
             </div>
         `).join("");
+        if (nav) {
+            nav.innerHTML = CONFIG_SECTIONS.map((section, idx) =>
+                `<button type="button" class="config-nav-item${idx === activeConfigSectionIdx ? " active" : ""}" data-config-jump="${idx}"><span>${escapeHtml(section.title)}</span><span class="config-nav-count">${section.fields.length}</span></button>`
+            ).join("");
+        }
+        applyConfigView();
+    }
+
+    function applyConfigView() {
+        const kw = String(document.getElementById("configSearchInput")?.value || "").trim().toLowerCase();
+        const activeTitle = document.getElementById("configActiveTitle");
+        const activeDesc = document.getElementById("configActiveDesc");
+        const sectionMeta = CONFIG_SECTIONS[activeConfigSectionIdx] || CONFIG_SECTIONS[0];
+
+        document.querySelectorAll("#configSectionNav .config-nav-item").forEach((btn) => {
+            btn.classList.toggle("active", !kw && Number(btn.dataset.configJump) === activeConfigSectionIdx);
+        });
+
+        let matchedSections = 0;
+        document.querySelectorAll("#configForm .config-section-card").forEach((card) => {
+            const idx = Number(card.dataset.sectionIndex || 0);
+            if (!kw) {
+                const isActive = idx === activeConfigSectionIdx;
+                card.classList.toggle("is-hidden", !isActive);
+                card.querySelectorAll(".config-field").forEach((f) => f.classList.remove("is-hidden"));
+                if (isActive) matchedSections += 1;
+                return;
+            }
+            const titleMatch = (card.dataset.sectionTitle || "").toLowerCase().includes(kw);
+            let visibleFields = 0;
+            card.querySelectorAll(".config-field").forEach((fieldEl) => {
+                const text = (fieldEl.textContent || "").toLowerCase();
+                const key = (fieldEl.querySelector("[data-config-key]")?.dataset.configKey || "").toLowerCase();
+                const matched = titleMatch || text.includes(kw) || key.includes(kw);
+                fieldEl.classList.toggle("is-hidden", !matched);
+                if (matched) visibleFields += 1;
+            });
+            card.classList.toggle("is-hidden", visibleFields === 0);
+            if (visibleFields > 0) matchedSections += 1;
+        });
+
+        if (activeTitle) activeTitle.textContent = kw ? `搜索结果「${kw}」` : (sectionMeta ? sectionMeta.title : "系统配置");
+        if (activeDesc) activeDesc.textContent = kw ? `共匹配 ${matchedSections} 个配置分组` : (sectionMeta ? sectionMeta.desc : "");
     }
 
     function renderConfigField(field) {
         const value = getConfigValue(field.key);
         const id = "cfg_" + field.key.replace(/\./g, "_");
         const wide = field.wide ? " wide" : "";
+        const labelHtml = `<span class="config-field-label"><span>${escapeHtml(field.label)}</span><span class="config-field-key">${escapeHtml(field.key)}</span></span>`;
+        const helpHtml = `<span class="config-help">${escapeHtml(getConfigHelp(field))}</span>`;
         const testButton = field.testKind
-            ? `<button type="button" id="cfgTestBtn_${field.testKind}" class="admin-btn config-test-btn" data-action="test-ai-model" data-test-kind="${field.testKind}">测试</button>`
+            ? `<button type="button" id="cfgTestBtn_${field.testKind}" class="admin-btn config-test-btn" data-action="test-ai-model" data-test-kind="${field.testKind}">测试连通</button>`
             : "";
         const testStatus = field.testKind
             ? `<span id="cfgTestStatus_${field.testKind}" class="config-test-status" aria-live="polite"></span>`
             : "";
         if (field.type === "select" || field.type === "route") {
             const options = field.type === "route" ? ["main", "backup"] : field.options;
-            return `<label class="config-field${wide}">${escapeHtml(field.label)}<select id="${id}" class="admin-input" data-config-key="${field.key}" data-config-type="${field.type}">${options.map((opt) => `<option value="${opt}" ${String(value) === opt ? "selected" : ""}>${opt}</option>`).join("")}</select><span class="config-help">${escapeHtml(getConfigHelp(field))}</span></label>`;
+            return `<label class="config-field${wide}">${labelHtml}<select id="${id}" class="admin-input" data-config-key="${field.key}" data-config-type="${field.type}">${options.map((opt) => `<option value="${opt}" ${String(value) === opt ? "selected" : ""}>${opt}</option>`).join("")}</select>${helpHtml}</label>`;
         }
         if (field.type === "boolean") {
             const boolValue = value === true || String(value).toLowerCase() === "true";
-            return `<label class="config-field${wide}">${escapeHtml(field.label)}<select id="${id}" class="admin-input" data-config-key="${field.key}" data-config-type="${field.type}"><option value="false" ${!boolValue ? "selected" : ""}>关闭</option><option value="true" ${boolValue ? "selected" : ""}>启用</option></select><span class="config-help">${escapeHtml(getConfigHelp(field))}</span></label>`;
+            return `<label class="config-field${wide}">${labelHtml}<select id="${id}" class="admin-input" data-config-key="${field.key}" data-config-type="${field.type}"><option value="false" ${!boolValue ? "selected" : ""}>关闭</option><option value="true" ${boolValue ? "selected" : ""}>启用</option></select>${helpHtml}</label>`;
         }
         if (field.type === "textarea") {
-            return `<label class="config-field${wide}">${escapeHtml(field.label)}<textarea id="${id}" class="admin-textarea config-textarea" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(value)}</textarea><span class="config-help">${escapeHtml(getConfigHelp(field))}</span></label>`;
+            return `<label class="config-field${wide}">${labelHtml}<textarea id="${id}" class="admin-textarea config-textarea" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(value)}</textarea>${helpHtml}</label>`;
         }
         if (field.type === "list") {
             const text = Array.isArray(value) ? value.join("\n") : String(value || "");
-            return `<label class="config-field${wide}">${escapeHtml(field.label)}<textarea id="${id}" class="admin-textarea config-textarea small" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(text)}</textarea><span class="config-help">${escapeHtml(getConfigHelp(field))}</span></label>`;
+            return `<label class="config-field${wide}">${labelHtml}<textarea id="${id}" class="admin-textarea config-textarea small" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(text)}</textarea>${helpHtml}</label>`;
         }
         if (field.type === "objectMap") {
             const text = formatObjectMapValue(field.key, value);
-            return `<label class="config-field${wide}">${escapeHtml(field.label)}<textarea id="${id}" class="admin-textarea config-textarea" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(text)}</textarea><span class="config-help">${escapeHtml(getConfigHelp(field))}</span></label>`;
+            return `<label class="config-field${wide}">${labelHtml}<textarea id="${id}" class="admin-textarea config-textarea" data-config-key="${field.key}" data-config-type="${field.type}">${escapeHtml(text)}</textarea>${helpHtml}</label>`;
         }
         const step = field.step ? ` step="${field.step}"` : "";
         const input = `<input id="${id}" class="admin-input" type="${field.type === "password" ? "password" : field.type}"${step} value="${escapeHtml(value)}" data-config-key="${field.key}" data-config-type="${field.type}">`;
-        const control = field.testKind ? `<div class="config-test-row">${input}${testButton}</div>` : input;
-        return `<label class="config-field${wide}">${escapeHtml(field.label)}${control}<span class="config-help">${escapeHtml(getConfigHelp(field))}</span>${testStatus}</label>`;
+        let control = input;
+        if (field.testKind) {
+            control = `<div class="config-test-row">${input}${testButton}</div>`;
+        } else if (field.type === "password") {
+            control = `<div class="config-password-row">${input}<button type="button" class="admin-btn config-pwd-toggle" data-toggle-pwd="${id}">显示</button></div>`;
+        }
+        return `<label class="config-field${wide}">${labelHtml}${control}${helpHtml}${testStatus}</label>`;
     }
 
     function collectConfigForm() {
@@ -594,8 +633,9 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
 
     function setStatus(el, msg, cls) {
         if (!el) return;
+        const base = el.id === "adminStatus" ? "admin-status-inline" : "admin-status";
         el.textContent = msg || "";
-        el.className = "admin-status" + (cls ? (" " + cls) : "");
+        el.className = base + (cls ? (" " + cls) : "");
     }
 
     async function doLogin() {
@@ -714,7 +754,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
             health: indexValue !== "" ? (sources[Number(indexValue)]?.health || {}) : {},
         };
         if (!source.name.trim() || !source.address.trim()) {
-            alert("新闻源名称和地址不能为空");
+            UI.showToast("新闻源名称和地址不能为空", "warn");
             return;
         }
         if (indexValue === "") {
@@ -734,7 +774,13 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
     }
 
     async function removeSource(index) {
-        if (!confirm("确定删除这个新闻源吗？")) return;
+        const ok = await UI.showConfirm({
+            title: "删除新闻源",
+            message: "确定删除这个新闻源吗？",
+            confirmText: "确认删除",
+            danger: true
+        });
+        if (!ok) return;
         const removed = sources.splice(index, 1);
         renderSources();
         const saved = await saveSources(true);
@@ -791,7 +837,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         const item = preview[itemIndex] || {};
         const url = String(item.url || "").trim();
         if (!url) {
-            alert("该条新闻没有可测试的链接");
+            UI.showToast("该条新闻没有可测试的链接", "warn");
             return;
         }
 
@@ -987,16 +1033,22 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
     }
 
     async function waitForRestartAndReload() {
-        for (let i = 0; i < 30; i++) {
+        const statusEl = document.getElementById("adminStatus");
+        UI.showToast("配置已保存，正在等待服务重启并自动重连...", "info", 5000);
+        for (let i = 1; i <= 30; i++) {
+            setStatus(statusEl, `服务重启中，正在检测重连（${i}/30s）...`, "");
             await new Promise((r) => setTimeout(r, 1000));
             try {
                 const resp = await fetch("/api/admin/config", { method: "GET", cache: "no-store" });
                 if (resp.ok) {
+                    setStatus(statusEl, "服务已恢复，正在刷新页面...", "ok");
                     location.reload();
                     return;
                 }
             } catch (e) {}
         }
+        setStatus(statusEl, "等待重连超时，请手动刷新页面检查服务状态。", "error");
+        UI.showToast("等待服务重连超时，请手动刷新页面", "warn");
     }
 
     async function saveConfig() {
@@ -1056,173 +1108,6 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         return true;
     }
 
-    function setLogsHint(text) {
-        const el = document.getElementById("logsRetentionInfo");
-        if (el) el.textContent = text || "";
-    }
-
-    function getSelectedLogSource() {
-        const sel = document.getElementById("logSourceSelect");
-        return (sel?.value || "realtime").trim() || "realtime";
-    }
-
-    function updateLogsToolbarState() {
-        const clearBtn = document.getElementById("clearLogsBtn");
-        const source = getSelectedLogSource();
-        if (clearBtn) clearBtn.disabled = source !== "realtime";
-    }
-
-    async function refreshLogFiles(preserveSelection = true) {
-        const sel = document.getElementById("logSourceSelect");
-        if (!sel) return;
-
-        const prev = preserveSelection ? getSelectedLogSource() : "realtime";
-        const resp = await fetch("/api/admin/log_files", { method: "GET", cache: "no-store" });
-        const data = await resp.json().catch(() => ({}));
-
-        const files = Array.isArray(data.files) ? data.files : [];
-        const retentionDays = data.retention_days || 3;
-        setLogsHint("日志目录: logs｜保留天数: " + retentionDays);
-
-        sel.innerHTML = "";
-        const optRealtime = document.createElement("option");
-        optRealtime.value = "realtime";
-        optRealtime.textContent = "实时（内存）";
-        sel.appendChild(optRealtime);
-
-        files.forEach((f) => {
-            const name = (f && f.name) ? String(f.name) : "";
-            if (!name) return;
-            const opt = document.createElement("option");
-            opt.value = name;
-            opt.textContent = name;
-            sel.appendChild(opt);
-        });
-
-        const candidates = Array.from(sel.options).map(o => o.value);
-        if (candidates.includes(prev)) {
-            sel.value = prev;
-        } else if (files.length > 0) {
-            sel.value = String(files[0].name);
-        } else {
-            sel.value = "realtime";
-        }
-
-        updateLogsToolbarState();
-    }
-
-    async function fetchRealtimeLogs() {
-        const logEl = document.getElementById("logViewer");
-        if (!logEl) return;
-        const resp = await fetch("/api/admin/logs", { method: "GET", cache: "no-store" });
-        if (!resp.ok) {
-            logEl.textContent = "日志加载失败（可能未登录或服务异常）";
-            return;
-        }
-        const data = await resp.json().catch(() => ({}));
-        const raw = data.logs || "";
-
-        const newLines = raw ? raw.split(/\r?\n/).reverse() : [];
-
-        // 内容未变化时跳过渲染，避免日志面板闪烁。
-        if (fullLogLines.length > 0 && newLines.length === fullLogLines.length && newLines[0] === fullLogLines[0]) {
-            return;
-        }
-
-        fullLogLines = newLines;
-        renderLogs();
-    }
-
-    async function fetchLogFile(name) {
-        const logEl = document.getElementById("logViewer");
-        if (!logEl) return;
-        const url = "/api/admin/log_file?name=" + encodeURIComponent(name) + "&tail_lines=5000";
-        const resp = await fetch(url, { method: "GET", cache: "no-store" });
-        if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            logEl.textContent = data.detail || "日志加载失败（可能未登录或文件不存在）";
-            return;
-        }
-        const data = await resp.json().catch(() => ({}));
-        const raw = data.text || "";
-        const newLines = raw ? raw.split(/\r?\n/).reverse() : [];
-
-        renderedLimit = LOG_PAGE_SIZE;
-        fullLogLines = newLines;
-        renderLogs();
-
-        const retentionDays = data.retention_days || 3;
-        const total = data.total_lines || 0;
-        const returned = data.returned_lines || 0;
-        const truncated = !!data.truncated;
-        const suffix = truncated ? ("｜仅展示最后 " + returned + "/" + total + " 行") : ("｜共 " + total + " 行");
-        setLogsHint("日志目录: logs｜保留天数: " + retentionDays + "｜当前文件: " + (data.name || name) + suffix);
-    }
-
-    async function fetchLogsBySource() {
-        const source = getSelectedLogSource();
-        updateLogsToolbarState();
-        if (source === "realtime") {
-            await fetchRealtimeLogs();
-            return;
-        }
-        await fetchLogFile(source);
-    }
-
-    function renderLogs() {
-        const logEl = document.getElementById("logViewer");
-        if (!logEl) return;
-
-        // 判断用户是否停留在顶部查看最新日志。
-        const isAtTop = logEl.scrollTop < 50;
-
-        const slice = fullLogLines.slice(0, renderedLimit);
-        logEl.textContent = slice.join("\n");
-
-        // 若用户原本在顶部，保持顶部位置以便继续查看最新日志。
-        if (isAtTop) {
-            logEl.scrollTop = 0;
-        }
-    }
-
-    function onLogScroll() {
-        const logEl = document.getElementById("logViewer");
-        if (!logEl) return;
-
-        const { scrollTop, scrollHeight, clientHeight } = logEl;
-        // 滚动接近底部时继续加载更旧日志。
-        if (scrollTop + clientHeight >= scrollHeight - 50) {
-            if (renderedLimit < fullLogLines.length) {
-                renderedLimit += LOG_PAGE_SIZE;
-                // 追加旧日志后保留当前滚动上下文，减少视图跳动。
-                renderLogs();
-            }
-        }
-    }
-
-    async function clearLogs() {
-        if (getSelectedLogSource() !== "realtime") return;
-        const btn = document.getElementById("clearLogsBtn");
-        return UI.withBusyButton(btn, async () => {
-            try {
-                const resp = await fetch("/api/admin/logs", { method: "DELETE" });
-                if (!resp.ok) return;
-                fullLogLines = [];
-                renderedLimit = LOG_PAGE_SIZE;
-                await fetchRealtimeLogs();
-            } catch (e) {
-                setStatus(document.getElementById("adminStatus"), "清空日志失败", "error");
-            }
-        }, "清空中...");
-    }
-
-    function stopLogsPolling() {
-        if (logsTimer) {
-            clearInterval(logsTimer);
-            logsTimer = null;
-        }
-    }
-
     function setTab(tab) {
         const validTabs = ["config", "sources", "prompts", "tools", "logs"];
         const targetTab = validTabs.includes(tab) ? tab : "config";
@@ -1250,11 +1135,11 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         const panelPrompts = document.getElementById("panelPrompts");
         const panelTools = document.getElementById("panelTools");
 
-        if (tabConfigBtn) tabConfigBtn.classList.toggle("active", targetTab === "config");
-        if (tabSourcesBtn) tabSourcesBtn.classList.toggle("active", targetTab === "sources");
-        if (tabLogsBtn) tabLogsBtn.classList.toggle("active", targetTab === "logs");
-        if (tabPromptsBtn) tabPromptsBtn.classList.toggle("active", targetTab === "prompts");
-        if (tabToolsBtn) tabToolsBtn.classList.toggle("active", targetTab === "tools");
+        if (tabConfigBtn) { tabConfigBtn.classList.toggle("active", targetTab === "config"); tabConfigBtn.setAttribute("aria-selected", String(targetTab === "config")); }
+        if (tabSourcesBtn) { tabSourcesBtn.classList.toggle("active", targetTab === "sources"); tabSourcesBtn.setAttribute("aria-selected", String(targetTab === "sources")); }
+        if (tabLogsBtn) { tabLogsBtn.classList.toggle("active", targetTab === "logs"); tabLogsBtn.setAttribute("aria-selected", String(targetTab === "logs")); }
+        if (tabPromptsBtn) { tabPromptsBtn.classList.toggle("active", targetTab === "prompts"); tabPromptsBtn.setAttribute("aria-selected", String(targetTab === "prompts")); }
+        if (tabToolsBtn) { tabToolsBtn.classList.toggle("active", targetTab === "tools"); tabToolsBtn.setAttribute("aria-selected", String(targetTab === "tools")); }
 
         if (panelConfig) panelConfig.classList.toggle("active", targetTab === "config");
         if (panelSources) panelSources.classList.toggle("active", targetTab === "sources");
@@ -1262,24 +1147,10 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         if (panelPrompts) panelPrompts.classList.toggle("active", targetTab === "prompts");
         if (panelTools) panelTools.classList.toggle("active", targetTab === "tools");
 
-        stopLogsPolling();
+        adminLogsCtrl?.deactivateLogsTab();
 
         if (targetTab === "logs") {
-            renderedLimit = LOG_PAGE_SIZE;
-            fullLogLines = [];
-            refreshLogFiles(false).then(async () => {
-                if (activeTab !== "logs") return;
-                const source = getSelectedLogSource();
-                if (source === "realtime") {
-                    await fetchRealtimeLogs();
-                    if (activeTab === "logs" && getSelectedLogSource() === "realtime") {
-                        stopLogsPolling();
-                        logsTimer = setInterval(fetchRealtimeLogs, 1500);
-                    }
-                } else {
-                    await fetchLogFile(source);
-                }
-            });
+            adminLogsCtrl?.activateLogsTab();
         } else if (targetTab === "prompts") {
             adminToolsCtrl?.loadPrompts();
         } else if (targetTab === "tools") {
@@ -1324,11 +1195,39 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         }
 
         adminToolsCtrl = window.TrendSonarAdminTools.create({ setStatus });
+        adminLogsCtrl = window.TrendSonarAdminLogs.create({
+            setStatus,
+            isLogsTabActive: () => activeTab === "logs",
+            onOpenConfig: () => {
+                activeConfigSectionIdx = 1;
+                setTab("config");
+                applyConfigView();
+            }
+        });
+        adminLogsCtrl.startTaskPolling();
 
         document.getElementById("reloadConfigBtn")?.addEventListener("click", loadConfig);
         document.getElementById("toggleAdvancedConfigBtn")?.addEventListener("click", toggleAdvancedConfig);
         document.getElementById("saveConfigBtn")?.addEventListener("click", saveConfig);
         document.getElementById("logoutBtn")?.addEventListener("click", logout);
+        document.getElementById("configSearchInput")?.addEventListener("input", UI.debounce(applyConfigView, 120));
+        document.getElementById("configSectionNav")?.addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-config-jump]");
+            if (!btn) return;
+            activeConfigSectionIdx = Number(btn.dataset.configJump || 0);
+            const searchEl = document.getElementById("configSearchInput");
+            if (searchEl && searchEl.value) searchEl.value = "";
+            applyConfigView();
+        });
+        document.getElementById("configForm")?.addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-toggle-pwd]");
+            if (!btn) return;
+            const input = document.getElementById(btn.dataset.togglePwd || "");
+            if (!input) return;
+            const show = input.type === "password";
+            input.type = show ? "text" : "password";
+            btn.textContent = show ? "隐藏" : "显示";
+        });
 
         document.getElementById("tabConfigBtn")?.addEventListener("click", () => setTab("config"));
         document.getElementById("tabSourcesBtn")?.addEventListener("click", () => setTab("sources"));
@@ -1340,27 +1239,6 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         document.getElementById("refreshAgentToolsBtn")?.addEventListener("click", () => adminToolsCtrl.loadAgentTools());
         document.getElementById("addAgentToolBtn")?.addEventListener("click", () => adminToolsCtrl.openAgentToolModal());
         document.getElementById("editAgentPromptBtn")?.addEventListener("click", () => adminToolsCtrl.openAgentPromptEditor());
-
-        document.getElementById("refreshLogsBtn")?.addEventListener("click", async () => {
-            await refreshLogFiles(true);
-            await fetchLogsBySource();
-        });
-        document.getElementById("clearLogsBtn")?.addEventListener("click", clearLogs);
-        document.getElementById("logSourceSelect")?.addEventListener("change", async () => {
-            stopLogsPolling();
-            renderedLimit = LOG_PAGE_SIZE;
-            fullLogLines = [];
-            const source = getSelectedLogSource();
-            if (source === "realtime") {
-                await fetchRealtimeLogs();
-                if (activeTab === "logs" && getSelectedLogSource() === "realtime") {
-                    logsTimer = setInterval(fetchRealtimeLogs, 1500);
-                }
-            } else {
-                await fetchLogFile(source);
-            }
-            updateLogsToolbarState();
-        });
 
         document.getElementById("reloadSourcesBtn")?.addEventListener("click", loadSources);
         document.getElementById("addSourceBtn")?.addEventListener("click", addSource);
@@ -1394,9 +1272,6 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         document.addEventListener("keydown", (e) => {
             if (e.key === "Escape") closeTopAdminModal();
         });
-
-        const logViewer = document.getElementById("logViewer");
-        if (logViewer) logViewer.addEventListener("scroll", onLogScroll);
 
         document.addEventListener("click", (event) => {
             const actionEl = event.target.closest("[data-action]");
@@ -1467,7 +1342,7 @@ const adminPageData = adminPageDataEl ? JSON.parse(adminPageDataEl.textContent |
         });
 
         window.addEventListener("resize", UI.debounce(resizeEditors, 150));
-        window.addEventListener("pagehide", stopLogsPolling);
+        window.addEventListener("pagehide", () => adminLogsCtrl?.stopAll());
         initCodeEditor();
         loadConfig();
 

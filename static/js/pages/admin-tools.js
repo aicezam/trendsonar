@@ -169,16 +169,17 @@
                     if (!resp.ok) {
                         const err = await resp.json().catch(function () { return {}; });
                         setStatus(statusEl, err.detail || "保存失败", "error");
-                        alert("保存失败: " + (err.detail || "未知错误"));
+                        UI.showToast("保存失败：" + (err.detail || "未知错误"), "error");
                         return;
                     }
                     const resData = await resp.json();
                     if (resData.data) allPrompts[key] = resData.data;
                     closePromptModal();
                     setStatus(statusEl, "提示词保存成功", "ok");
+                    UI.showToast("提示词已保存并生效", "success");
                 } catch (e) {
                     setStatus(statusEl, "保存失败: " + ((e && e.message) || e), "error");
-                    alert("保存失败: " + ((e && e.message) || e));
+                    UI.showToast("保存失败：" + ((e && e.message) || e), "error");
                 }
             }, "保存中...");
         }
@@ -376,13 +377,13 @@
             try {
                 parameters = JSON.parse(document.getElementById("agentToolParameters")?.value || "{}");
             } catch (e) {
-                alert("参数 JSON 不合法: " + e.message);
+                UI.showToast("参数 JSON 不合法：" + e.message, "error");
                 return;
             }
             try {
                 executor = JSON.parse(document.getElementById("agentToolExecutor")?.value || "{}");
             } catch (e) {
-                alert("执行器 JSON 不合法: " + e.message);
+                UI.showToast("执行器 JSON 不合法：" + e.message, "error");
                 return;
             }
             const payload = {
@@ -410,6 +411,7 @@
                     }
                     closeAgentToolModal();
                     setStatus(statusEl, "工具已保存", "ok");
+                    UI.showToast("工具已保存", "success");
                     await loadAgentTools();
                 } catch (e) {
                     setStatus(statusEl, "工具保存失败: " + ((e && e.message) || e), "error");
@@ -418,7 +420,13 @@
         }
 
         async function deleteAgentTool(name, triggerBtn) {
-            if (!confirm("确定删除这个自定义工具吗？")) return;
+            const ok = await UI.showConfirm({
+                title: "删除自定义工具",
+                message: "确定删除这个自定义工具吗？删除后智能体将无法调用该工具。",
+                confirmText: "确认删除",
+                danger: true
+            });
+            if (!ok) return;
             const statusEl = document.getElementById("adminStatus");
             return UI.withBusyButton(triggerBtn, async function () {
                 try {
@@ -426,12 +434,15 @@
                     if (!resp.ok) {
                         const data = await resp.json().catch(function () { return {}; });
                         setStatus(statusEl, data.detail || "删除失败", "error");
+                        UI.showToast(data.detail || "删除失败", "error");
                         return;
                     }
                     setStatus(statusEl, "工具已删除", "ok");
+                    UI.showToast("工具已删除", "success");
                     await loadAgentTools();
                 } catch (e) {
                     setStatus(statusEl, "删除失败: " + ((e && e.message) || e), "error");
+                    UI.showToast("删除失败：" + ((e && e.message) || e), "error");
                 }
             }, "删除中...");
         }

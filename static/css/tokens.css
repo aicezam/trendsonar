@@ -1,0 +1,187 @@
+/* 本文件定义 TrendSonar 全站设计系统变量（浅色/深色主题语义配色、容器宽度、圆角、阴影与层级）。 */
+:root {
+    color-scheme: light;
+    --container-max: 1200px;
+
+    /* 品牌与强调色 */
+    --primary-color: #10b981;
+    --primary-hover: #059669;
+    --primary-light: rgba(16, 185, 129, 0.12);
+    --primary-border: rgba(16, 185, 129, 0.28);
+    --secondary-color: #2563eb;
+    --secondary-light: rgba(37, 99, 235, 0.11);
+    --accent-blue: #2563eb;
+    --accent-cyan: #0891b2;
+
+    /* 文本层级 */
+    --text-main: #0f172a;
+    --text-body: #334155;
+    --text-secondary: #475569;
+    --text-light: #64748b;
+
+    /* 表面与背景 */
+    --bg-body: #f4f8f6;
+    --bg-card: #ffffff;
+    --bg-soft: #eef5f2;
+    --bg-elevated: #ffffff;
+    --bg-overlay: rgba(15, 23, 42, 0.52);
+    --border-color: rgba(15, 23, 42, 0.11);
+    --border-strong: rgba(15, 23, 42, 0.2);
+
+    /* 语义状态色 */
+    --ok-color: #059669;
+    --success-color: #10b981;
+    --success-light: rgba(16, 185, 129, 0.13);
+    --warn-color: #d97706;
+    --warn-light: rgba(245, 158, 11, 0.14);
+    --danger-color: #dc2626;
+    --heat-color: #ef4444;
+    --heat-hot: #dc2626;
+    --heat-warm: #d97706;
+    --heat-light: rgba(239, 68, 68, 0.11);
+
+    /* 情感与徽章语义色 */
+    --sent-pos-bg: rgba(16, 185, 129, 0.13);
+    --sent-pos-text: #047857;
+    --sent-neg-bg: rgba(239, 68, 68, 0.12);
+    --sent-neg-text: #dc2626;
+    --sent-neu-bg: rgba(100, 116, 139, 0.12);
+    --sent-neu-text: #475569;
+
+    --tag-category-bg: rgba(37, 99, 235, 0.11);
+    --tag-category-text: #1d4ed8;
+
+    /* 词云与引用标签双模安全色 */
+    --tone-entity-bg: #eff6ff;
+    --tone-entity-bg-hover: #dbeafe;
+    --tone-entity-border: rgba(37, 99, 235, 0.25);
+    --tone-entity-text: #1d4ed8;
+
+    --tone-pos-bg: #ecfdf5;
+    --tone-pos-bg-hover: #d1fae5;
+    --tone-pos-border: rgba(16, 185, 129, 0.26);
+    --tone-pos-text: #047857;
+
+    --tone-neg-bg: #fef2f2;
+    --tone-neg-bg-hover: #fee2e2;
+    --tone-neg-border: rgba(239, 68, 68, 0.26);
+    --tone-neg-text: #b91c1c;
+
+    --tone-pink-bg: rgba(236, 72, 153, 0.12);
+    --tone-pink-border: rgba(236, 72, 153, 0.24);
+    --tone-pink-text: #be185d;
+
+    /* 图表语义色（供 JS 读取联动 ECharts / Sigma） */
+    --chart-axis: #64748b;
+    --chart-grid: rgba(148, 163, 184, 0.22);
+    --chart-text: #334155;
+    --chart-tooltip-bg: rgba(255, 255, 255, 0.96);
+    --chart-tooltip-border: rgba(15, 23, 42, 0.12);
+    --chart-pie-border: #ffffff;
+
+    /* 氛围装饰渐变 */
+    --surface-glow: rgba(16, 185, 129, 0.08);
+    --surface-warm-glow: rgba(37, 99, 235, 0.05);
+
+    /* 圆角与阴影 */
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius: 16px;
+    --radius-lg: 20px;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 12px 32px rgba(15, 23, 42, 0.09);
+    --shadow-lg: 0 24px 64px rgba(15, 23, 42, 0.16);
+
+    /* 层级规范 */
+    --z-header: 50;
+    --z-sticky: 40;
+    --z-dropdown: 70;
+    --z-drawer: 200;
+    --z-chat: 260;
+    --z-modal: 1100;
+    --z-modal-stacked: 1250;
+    --z-dialog: 1400;
+    --z-toast: 1500;
+}
+
+html[data-theme="dark"] {
+    color-scheme: dark;
+
+    --primary-color: #34d399;
+    --primary-hover: #10b981;
+    --primary-light: rgba(52, 211, 153, 0.16);
+    --primary-border: rgba(52, 211, 153, 0.34);
+    --secondary-color: #60a5fa;
+    --secondary-light: rgba(96, 165, 250, 0.16);
+    --accent-blue: #60a5fa;
+    --accent-cyan: #22d3ee;
+
+    --text-main: #eefcf7;
+    --text-body: #d3e2db;
+    --text-secondary: #a8bdb4;
+    --text-light: #7c938a;
+
+    --bg-body: #071411;
+    --bg-card: #0e1f1b;
+    --bg-soft: #132923;
+    --bg-elevated: #152e27;
+    --bg-overlay: rgba(2, 8, 6, 0.72);
+    --border-color: rgba(183, 210, 199, 0.14);
+    --border-strong: rgba(183, 210, 199, 0.26);
+
+    --ok-color: #34d399;
+    --success-color: #34d399;
+    --success-light: rgba(52, 211, 153, 0.16);
+    --warn-color: #fbbf24;
+    --warn-light: rgba(251, 191, 36, 0.16);
+    --danger-color: #fb7185;
+    --heat-color: #fb7185;
+    --heat-hot: #fb7185;
+    --heat-warm: #fbbf24;
+    --heat-light: rgba(251, 113, 133, 0.16);
+
+    --sent-pos-bg: rgba(52, 211, 153, 0.16);
+    --sent-pos-text: #6ee7b7;
+    --sent-neg-bg: rgba(251, 113, 133, 0.16);
+    --sent-neg-text: #fda4af;
+    --sent-neu-bg: rgba(148, 163, 184, 0.16);
+    --sent-neu-text: #cbd5e1;
+
+    --tag-category-bg: rgba(96, 165, 250, 0.18);
+    --tag-category-text: #93c5fd;
+
+    --tone-entity-bg: rgba(59, 130, 246, 0.16);
+    --tone-entity-bg-hover: rgba(59, 130, 246, 0.26);
+    --tone-entity-border: rgba(96, 165, 250, 0.34);
+    --tone-entity-text: #93c5fd;
+
+    --tone-pos-bg: rgba(16, 185, 129, 0.16);
+    --tone-pos-bg-hover: rgba(16, 185, 129, 0.26);
+    --tone-pos-border: rgba(52, 211, 153, 0.34);
+    --tone-pos-text: #6ee7b7;
+
+    --tone-neg-bg: rgba(244, 63, 94, 0.16);
+    --tone-neg-bg-hover: rgba(244, 63, 94, 0.26);
+    --tone-neg-border: rgba(251, 113, 133, 0.34);
+    --tone-neg-text: #fda4af;
+
+    --tone-pink-bg: rgba(244, 114, 182, 0.16);
+    --tone-pink-border: rgba(244, 114, 182, 0.32);
+    --tone-pink-text: #f9a8d4;
+
+    --chart-axis: #9cb3aa;
+    --chart-grid: rgba(183, 210, 199, 0.14);
+    --chart-text: #d7e7e0;
+    --chart-tooltip-bg: rgba(14, 31, 27, 0.96);
+    --chart-tooltip-border: rgba(183, 210, 199, 0.2);
+    --chart-pie-border: #0e1f1b;
+
+    --surface-glow: rgba(52, 211, 153, 0.10);
+    --surface-warm-glow: rgba(96, 165, 250, 0.08);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+    --shadow-md: 0 14px 34px rgba(0, 0, 0, 0.44);
+    --shadow-lg: 0 26px 70px rgba(0, 0, 0, 0.58);
+}

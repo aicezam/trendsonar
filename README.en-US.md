@@ -2,9 +2,9 @@
 
 # TrendSonar
 
-Current Version: **v0.2.10**
+Current Version: **v0.2.11**
 
-TrendSonar is a web tool designed for news aggregation, event deduplication, topic tracking, public opinion reporting, and news agent Q&A. It continuously fetches content from configured news sources, leveraging Embedding, OpenAI-compatible LLMs, Crawl4AI/Playwright for content fetching and structured analysis, to cluster, summarize, categorize, perform sentiment analysis, extract keywords/entities, organize topics, and generate reports.
+TrendSonar is a web tool designed for news aggregation, event deduplication, topic tracking, public opinion reporting, and news agent Q&A. It continuously fetches content from configured news sources, leveraging Embedding, OpenAI-compatible LLMs, `curl_cffi` + `Trafilatura` static extraction, and a reusable Playwright browser pool for content fetching and structured analysis, to cluster, summarize, categorize, perform sentiment analysis, extract keywords/entities, organize topics, and generate reports.
 
 The project is suitable for building personal or internal team news dashboards, such as tracking industry trends, monitoring public event progress, compiling keyword reports, generating daily hot news briefings, or using an agent to search the local news database via natural language. AI analysis results depend on source quality, model capabilities, prompts, and data accumulation time. It is recommended as an auxiliary reading and analysis tool; important conclusions should still be verified against the original sources.
 
@@ -24,7 +24,7 @@ Pharma/Healthcare Vertical Industry News: [https://mednews.izam.cn](https://medn
 - Compatible with RSS/XML, JSON APIs, and some web-based hot news sources.
 - Supports card-style addition, editing, deletion, and testing of news sources via the admin panel.
 - Tracks news source health status, including latest crawl results, test results, failure counts, and error messages.
-- Uses Crawl4AI/Playwright for full-text fetching, supporting dynamic page waiting, timeouts, retries, and concurrency control.
+- Uses `curl_cffi` + `JSON-LD/Trafilatura` static extraction with a reusable Playwright browser pool fallback, supporting domain strategy caching, dynamic page waiting, timeouts, retries, and concurrency control.
 - Supports auxiliary crawl configs like Weibo cookies, ignored domains, and keyword filtering.
 
 ### Hot News List & Semantic Search
@@ -80,7 +80,7 @@ Pharma/Healthcare Vertical Industry News: [https://mednews.izam.cn](https://medn
 - Database: SQLAlchemy Async, default SQLite, configurable PostgreSQL
 - AI Integration: OpenAI-compatible API, `openai` SDK, `pydantic-ai`
 - Vector Capabilities: Embedding API, default example uses SiliconFlow
-- Crawling Capabilities: aiohttp, BeautifulSoup, Crawl4AI, Playwright
+- Crawling Capabilities: aiohttp, curl_cffi, Trafilatura, BeautifulSoup, Playwright
 - Frontend Charts: ECharts
 - Image Generation: Pillow
 - Deployment: Docker / Docker Compose
@@ -357,6 +357,7 @@ If you need to expand RSS or hot news sources, refer to:
 
 ## Changelog
 
+- **v0.2.11**: Full-site UI and layered CSS refactor (`tokens.css` / `components.css`, unified dark mode with live ECharts theme sync, replaced all 32 native alerts/confirms/prompts with non-blocking Toast/modal dialogs, upgraded homepage AI drawer, graph zoom & hub terms, topic filters & timeline, report sticky TOC, and redesigned admin workspace with single-row topbar, sidebar-grouped config, and colored log terminal defaulting to `INFO`); fixed scheduled pipeline infinite error loop by pausing on errors and silently checking every 5s for config/DB/manual recovery with a live admin alert banner; replaced `Crawl4AI`/`litellm` with a leaner, higher-accuracy `curl_cffi` + `JSON-LD/Trafilatura` static extractor and single reusable Playwright browser pool (idle reaping, asset blocking, domain strategy cache, RSS `ETag/Last-Modified` 304 caching, and DOM-compacted AI fallback).
 - **v0.2.10**: Fixed undefined `source_dist` variable breaking AI analysis during global report generation; switched RSS/JSON feed fetching and admin source testing to standard RSS reader headers with automatic single fallback retry to browser User-Agent on HTTP 403/404/406 to avoid Akamai/Cloudflare WAF false blocks, and improved empty-message exception logging.
 - **v0.2.9**: Full-stack security hardening, performance, and stability release: added admin auth guards on prompts/topic refresh/admin routes, IP rate limiting on public AI endpoints, global SSRF protection (`SSRF_ALLOWLIST`, `TRUSTED_PROXY_IPS`), site-wide DOMPurify XSS sanitization, and `POST /api/agent/chat`; refactored crawler session reuse & browser lifecycle (eliminating nested Chromium leaks), added source circuit breaker and composite DB indexes, and removed forced per-cycle restarts; unified AI JSON/bool parsing, tightened clustering/topic/search accuracy, modularized large frontend/backend files, and fixed admin source toggle persistence, modal ESC layering, and chart race conditions.
 - **v0.2.8**: Enhanced news agent capabilities, added web search, web content fetching, news image generation, and admin custom HTTP tools; optimized news source card management, health status display, AI connectivity testing, log viewing, topic candidate cluster discovery, and AI batch review parameters; strengthened report term analysis, topic trends, and news detail experience.

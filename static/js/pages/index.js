@@ -112,13 +112,20 @@
         },
 
         chatBtn: document.getElementById("chatBtn"),
+        chatBackdrop: document.getElementById("chatBackdrop"),
         chatWindow: document.getElementById("chatWindow"),
+        chatNewBtn: document.getElementById("chatNewBtn"),
+        chatExpandBtn: document.getElementById("chatExpandBtn"),
         closeChat: document.getElementById("closeChat"),
         chatMessages: document.getElementById("chatMessages"),
         chatInput: document.getElementById("chatInput"),
         chatSend: document.getElementById("chatSend"),
         chatStop: document.getElementById("chatStop"),
-        modelSwitch: document.getElementById("modelSwitch")
+        modelSwitch: document.getElementById("modelSwitch"),
+
+        activeFiltersBar: document.getElementById("activeFiltersBar"),
+        activeFiltersChips: document.getElementById("activeFiltersChips"),
+        filterResultMeta: document.getElementById("filterResultMeta")
     };
 
     let msRegion = null;
@@ -426,17 +433,24 @@
         if (!els.categoryTabs) return;
         els.categoryTabs.innerHTML = "";
         categories.forEach(function (cat) {
-            const btn = document.createElement("div");
+            const btn = document.createElement("button");
+            btn.type = "button";
             btn.className = "category-tab-item";
+            btn.setAttribute("role", "tab");
             btn.textContent = cat;
             const isAll = state.filter.category === "all" || !state.filter.category;
             const isActive = (cat === "全部" && isAll) || (cat === state.filter.category);
-            if (isActive) btn.classList.add("active");
+            btn.classList.toggle("active", isActive);
+            btn.setAttribute("aria-selected", String(isActive));
 
             btn.onclick = function () {
                 state.filter.category = (cat === "全部") ? "all" : cat;
-                Array.from(els.categoryTabs.children).forEach(function (c) { c.classList.remove("active"); });
+                Array.from(els.categoryTabs.children).forEach(function (c) {
+                    c.classList.remove("active");
+                    c.setAttribute("aria-selected", "false");
+                });
                 btn.classList.add("active");
+                btn.setAttribute("aria-selected", "true");
                 const container = els.categoryTabs;
                 const scrollLeft = btn.offsetLeft - (container.offsetWidth / 2) + (btn.offsetWidth / 2);
                 container.scrollTo({ left: scrollLeft, behavior: "smooth" });
@@ -493,8 +507,69 @@
     function setChatOpen(open) {
         state.chat.isOpen = Boolean(open);
         els.chatWindow.classList.toggle("show", state.chat.isOpen);
+        if (els.chatBackdrop) els.chatBackdrop.classList.toggle("show", state.chat.isOpen);
         els.chatBtn.setAttribute("aria-expanded", String(state.chat.isOpen));
         if (state.chat.isOpen) els.chatInput.focus();
+    }
+
+    function resetChatConversation() {
+        if (state.chat.abortController) state.chat.abortController.abort();
+        state.chat.conversationId = "";
+        try { localStorage.removeItem("agent_conversation_id"); } catch (e) {}
+        els.chatMessages.innerHTML = '<div class="message ai">已开启新对话，请问有什么可以帮你？</div>';
+        UI.showToast("已开启新对话", "info", 2000);
+        els.chatInput.focus();
+    }
+
+    function renderActiveFilters() {
+        if (!els.activeFiltersBar || !els.activeFiltersChips) return;
+        const chips = [];
+        if (state.filter.q) chips.push({ key: "q", label: "关键词：" + state.filter.q });
+        if (state.filter.category && state.filter.category !== "all") chips.push({ key: "category", label: "分类：" + state.filter.category });
+        if (state.filter.dateOption !== DEFAULT_INDEX_TIME_RANGE) {
+            const opt = TIME_OPTIONS.find(function (o) { return o.value === state.filter.dateOption; });
+            const rangeText = state.filter.dateOption === "other"
+                ? ((state.filter.startDate || "不限") + " ~ " + (state.filter.endDate || "不限"))
+                : (opt ? opt.label : state.filter.dateOption);
+            chips.push({ key: "date", label: "时间：" + rangeText });
+        }
+        if (state.filter.source) chips.push({ key: "source", label: "来源：" + state.filter.source });
+        if (state.filter.region) chips.push({ key: "region", label: "地区：" + state.filter.region });
+
+        els.activeFiltersChips.innerHTML = chips.map(function (c) {
+            return '<span class="filter-chip">' + UI.escapeHtml(c.label) +
+                '<button type="button" data-clear-filter="' + c.key + '" aria-label="移除筛选 ' + UI.escapeHtml(c.label) + '">×</button></span>';
+        }).join("");
+
+        const countText = state.list.length ? ("已加载 " + state.list.length + " 条" + (state.hasMore ? "+" : "")) : "";
+        if (els.filterResultMeta) els.filterResultMeta.textContent = countText;
+        els.activeFiltersBar.classList.toggle("is-hidden", chips.length === 0 && !countText);
+    }
+
+    function clearSingleFilter(key) {
+        if (key === "q") {
+            state.filter.q = "";
+            els.desktopSearch.value = "";
+            els.mobileTopSearchInput.value = "";
+        } else if (key === "category") {
+            state.filter.category = "all";
+            Array.from(els.categoryTabs.children).forEach(function (tab, idx) {
+                tab.classList.toggle("active", idx === 0);
+                tab.setAttribute("aria-selected", String(idx === 0));
+            });
+        } else if (key === "date") {
+            state.filter.dateTouched = false;
+            setTimeOption(DEFAULT_INDEX_TIME_RANGE, { auto: true, skipFetch: true });
+        } else if (key === "source") {
+            state.filter.source = "";
+            if (msSource) msSource.updateSelected("");
+            if (msMobileSource) msMobileSource.updateSelected("");
+        } else if (key === "region") {
+            state.filter.region = "";
+            if (msRegion) msRegion.updateSelected("");
+            if (msMobileRegion) msMobileRegion.updateSelected("");
+        }
+        fetchNews(true);
     }
 
     function setChatBusyUI(busy) {
@@ -509,6 +584,20 @@
     function bindChatEvents() {
         els.chatBtn.onclick = function () { setChatOpen(!state.chat.isOpen); };
         els.closeChat.onclick = function () { setChatOpen(false); };
+        if (els.chatBackdrop) els.chatBackdrop.onclick = function () { setChatOpen(false); };
+        if (els.chatNewBtn) els.chatNewBtn.onclick = resetChatConversation;
+        if (els.chatExpandBtn) {
+            els.chatExpandBtn.onclick = function () {
+                const expanded = els.chatWindow.classList.toggle("expanded");
+                els.chatExpandBtn.textContent = expanded ? "标准" : "加宽";
+            };
+        }
+        if (els.activeFiltersChips) {
+            els.activeFiltersChips.addEventListener("click", function (e) {
+                const btn = e.target.closest("[data-clear-filter]");
+                if (btn) clearSingleFilter(btn.dataset.clearFilter);
+            });
+        }
 
         els.modelSwitch.onclick = function () {
             state.chat.useBackup = !state.chat.useBackup;
@@ -1084,7 +1173,7 @@
                     "</div>" +
                     '<div class="meta-right">' +
                         '<span class="news-meta-item meta-time">' + UI.escapeHtml(timeStr) + "</span>" +
-                        '<span class="news-meta-item meta-action" role="button" tabindex="0" data-action="open-news-detail" data-news-id="' + newsId + '">详情</span>' +
+                        '<button class="news-meta-item meta-action" type="button" data-action="open-news-detail" data-news-id="' + newsId + '">详情</button>' +
                     "</div>" +
                 "</div>" +
                 '<div class="summary-box" id="summary-' + newsId + '">' +
@@ -1166,6 +1255,7 @@
             } else {
                 els.loading.classList.add("hidden");
             }
+            renderActiveFilters();
         } catch (err) {
             clearTimeout(timeoutId);
             if (seq !== state.newsRequestSeq) return;
@@ -1217,12 +1307,15 @@
         const safeHtml = UI.sanitizeHtml(summary);
         const textLength = UI.extractPlainText(safeHtml).length;
         if (textLength <= 300) {
-            return safeHtml + ' <button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成</button>';
+            return '<div class="summary-content">' + safeHtml + "</div>" +
+                '<div class="summary-actions"><button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成摘要</button></div>';
         }
         return '<div id="summary-content-' + newsId + '" class="summary-content collapsed">' + safeHtml + "</div>" +
-            '<button id="btn-expand-' + newsId + '" class="btn-link" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="true">查看全部</button>' +
-            '<button id="btn-collapse-' + newsId + '" class="btn-link is-hidden" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="false">收起</button>' +
-            '<button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成</button>';
+            '<div class="summary-actions">' +
+                '<button id="btn-expand-' + newsId + '" class="btn-link" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="true">查看全部</button>' +
+                '<button id="btn-collapse-' + newsId + '" class="btn-link is-hidden" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="false">收起</button>' +
+                '<button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成摘要</button>' +
+            "</div>";
     }
 
     async function genSummary(id) {
@@ -1248,8 +1341,9 @@
             box.innerHTML = renderSummaryHtml(data.summary, newsId);
             const item = state.list.find(function (i) { return Number(i.id) === newsId; });
             if (item) item.summary = data.summary;
+            UI.showToast("摘要已更新", "success");
         } catch (err) {
-            alert("生成失败：" + ((err && err.message) || "请稍后重试"));
+            UI.showToast("生成失败：" + ((err && err.message) || "请稍后重试"), "error");
             box.innerHTML = originalContent;
         } finally {
             state.isGenerating = false;

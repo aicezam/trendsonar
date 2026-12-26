@@ -12,7 +12,7 @@ import json
 import os
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from sqlalchemy import delete, desc, or_, select
@@ -711,6 +711,95 @@ async def run_pipeline_task(generate_daily: bool = True, run_topic_task: bool = 
         _malloc_trim()
 
 
+def _get_config_fingerprint() -> tuple[Any, ...]:
+    """
+    输入:
+    - 无
+
+    输出:
+    - 配置文件状态与关键环境变量指纹元组
+
+    作用:
+    - 在调度器因报错暂停后，每 5 秒静默检测配置是否已更新，避免重复抓取和刷屏报错
+    """
+    from app.core.config import CONFIG_PATH
+
+    try:
+        stat = CONFIG_PATH.stat()
+        file_sig: tuple[Any, ...] = (True, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        file_sig = (False, 0, 0)
+
+    env_keys = (
+        "DATABASE_URL",
+        "SILICONFLOW_API_KEY",
+        "SILICONFLOW_BASE_URL",
+        "EMBEDDING_MODEL",
+        "MAIN_AI_API_KEY",
+        "MAIN_AI_BASE_URL",
+        "MAIN_AI_MODEL",
+        "BACKUP_AI_API_KEY",
+        "BACKUP_AI_BASE_URL",
+        "BACKUP_AI_MODEL",
+    )
+    env_sig = tuple(os.environ.get(k, "") for k in env_keys)
+    return (file_sig, env_sig)
+
+
+async def _wait_for_error_recovery(
+    reason: str,
+    *,
+    poll_interval: float = 5.0,
+    check_db: bool = False,
+) -> None:
+    """
+    输入:
+    - `reason`: 导致调度暂停的错误原因说明
+    - `poll_interval`: 静默检查间隔（默认 5 秒）
+    - `check_db`: 是否同时检查数据库连接恢复
+
+    输出:
+    - 无（阻塞等待直到配置变更、任务被手动重新触发或数据库恢复）
+
+    作用:
+    - 发生错误时仅提示一次并暂停调度，避免全流程陷入死循环反复抓取和刷爆日志
+    """
+    logger.error(
+        f"🛑 定时全流程已暂停，等待修复: {reason}（系统将每 {int(poll_interval)} 秒静默检查一次配置/恢复状态，不再重复执行报错循环）"
+    )
+    await task_manager.update_progress("pipeline", f"报错已暂停（每 {int(poll_interval)} 秒检查恢复）: {reason}")
+
+    baseline_fp = _get_config_fingerprint()
+    baseline_status = await task_manager.get_status("pipeline")
+    baseline_started = baseline_status.get("started_at")
+
+    while True:
+        await asyncio.sleep(poll_interval)
+
+        # 1. 检测配置文件或关键环境变量是否已更新
+        current_fp = _get_config_fingerprint()
+        if current_fp != baseline_fp:
+            from app.core.config import reload_settings
+
+            global settings
+            settings = reload_settings()
+            ai_service.reload_config()
+            logger.info("🔄 检测到配置已变更，正在恢复定时全流程调度...")
+            return
+
+        # 2. 若由数据库异常暂停，检测数据库是否恢复连接
+        if check_db:
+            if (get_settings().DATABASE_URL or "").strip() and await check_db_connection():
+                logger.info("🔄 数据库连接已恢复，继续运行定时全流程调度...")
+                return
+
+        # 3. 检测管理员是否已手动触发或任务已成功完成
+        current_status = await task_manager.get_status("pipeline")
+        if current_status.get("started_at") != baseline_started or current_status.get("status") in ("running", "success"):
+            logger.info("🔄 检测到后台任务状态已更新，恢复定时调度...")
+            return
+
+
 async def scheduled_task() -> None:
     """
     输入:
@@ -720,7 +809,7 @@ async def scheduled_task() -> None:
     - 无
 
     作用:
-    - 定时调度入口：按固定间隔运行全流程，并在特定时刻生成日报/周报/月报
+    - 定时调度入口：按固定间隔运行全流程，发生异常时提示报错并暂停，每 5 秒静默检查一次恢复条件
     """
 
     logger.info("⏰ 定时任务调度器启动...")
@@ -742,16 +831,15 @@ async def scheduled_task() -> None:
             if rss_mb is not None or cgroup_mb is not None:
                 logger.debug(f"📈 内存状态: rss={rss_mb or 0:.1f}MB, cgroup={cgroup_mb or 0:.1f}MB")
 
-            if not await check_db_connection():
-                logger.warning("⚠️ 数据库连接异常，定时任务暂停运行，等待恢复...")
-                await asyncio.sleep(60)
-                continue
-
             current_settings = get_settings()
             if not (current_settings.DATABASE_URL or "").strip():
-                logger.warning("⚠️ 未配置 DATABASE_URL，定时任务暂停运行")
-                await asyncio.sleep(60)
+                await _wait_for_error_recovery("未配置 DATABASE_URL", check_db=True)
                 continue
+
+            if not await check_db_connection():
+                await _wait_for_error_recovery("数据库连接异常", check_db=True)
+                continue
+
             now = datetime.now()
 
             interval_seconds = current_settings.SCHEDULE_INTERVAL_MINUTES * 60
@@ -764,8 +852,8 @@ async def scheduled_task() -> None:
                     progress="定时全流程执行中",
                 )
                 if result.get("status") != "success":
-                    logger.warning(f"⚠️ 定时全流程未完成: {result}")
-                    await asyncio.sleep(30)
+                    err_msg = result.get("last_error") or f"任务状态异常 ({result.get('status')})"
+                    await _wait_for_error_recovery(err_msg)
                     continue
 
                 last_periodic_run = datetime.now()
@@ -806,30 +894,14 @@ async def scheduled_task() -> None:
                     _save_scheduler_state(last_periodic_run, last_topic_run, last_daily_final, last_weekly_final, last_monthly_final)
                     gc.collect()
 
-        except AIConfigurationError as e:
-            logger.error(f"🛑 配置错误: {e} 请检查 config.yaml 是否配置正确")
-            logger.warning("⚠️ 系统将进入维护模式，每 5 分钟自动重启服务检查一次...")
-            await asyncio.sleep(300)
-            
-            # 重新加载配置
-            from app.core.config import reload_settings
-            reload_settings()
-            
-            # 重新加载 AI 服务中的配置引用
-            from app.services.ai_service import ai_service
-            ai_service.reload_config()
-            
-            logger.info("🔄 配置已尝试重新加载")
-            
-            continue
-
-        except AIServiceUnavailableError as e:
-            logger.error(f"🛑 AI 服务持续不可用，本轮调度任务已停止: {e}")
-            await asyncio.sleep(300)
+        except (AIConfigurationError, AIServiceUnavailableError) as e:
+            await _wait_for_error_recovery(str(e))
             continue
 
         except Exception as e:
             logger.error(f"❌ 调度循环异常: {e}")
+            await _wait_for_error_recovery(str(e))
+            continue
 
         await asyncio.sleep(30)
 

@@ -510,7 +510,7 @@ class AgentService:
         async def web_search(ctx: RunContext[AgentDeps], q: str, limit: int = 5) -> Dict[str, Any]:
             return await agent_tool_service.web_search(q=q, limit=limit)
 
-        @agent.tool(description="抓取公开网页正文。工具会先校验 URL，随后复用 Crawl4AI/Playwright 读取正文；适合读取 web_search 找到的页面详情。")
+        @agent.tool(description="抓取公开网页正文。工具会先校验 URL，随后复用 curl_cffi+Trafilatura 与 Playwright 浏览器池读取正文；适合读取 web_search 找到的页面详情。")
         async def web_crawl_page(ctx: RunContext[AgentDeps], url: str, max_chars: int = 8000) -> Dict[str, Any]:
             return await agent_tool_service.web_crawl_page(url=url, max_chars=max_chars)
 

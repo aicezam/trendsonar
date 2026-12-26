@@ -1,151 +1,147 @@
-{# 本文件渲染首页新闻流、筛选工具、AI 助手和新闻详情弹窗。 #}
+{# 本文件渲染首页新闻流、筛选工具、Filter Chips、AI 助手抽屉和共享详情弹窗。 #}
 {% extends "base.html" %}
-{% block title %}TrendSonar{% endblock %}
+{% block title %}{{ settings.APP_NAME }}{% endblock %}
 {% block head %}
     <link rel="stylesheet" href="/static/css/pages/index.css?v={{ settings.VERSION }}">
-    <script src="/static/echarts.min.js"></script>
+    <script src="/static/echarts.min.js?v={{ settings.VERSION }}"></script>
 {% endblock %}
 {% block content %}
 
     <!-- 移动端筛选抽屉 -->
-    <div id="mobileMenu" class="mobile-menu-overlay">
+    <div id="mobileMenu" class="mobile-menu-overlay" role="dialog" aria-modal="true" aria-label="筛选选项">
         <div class="mobile-menu-content">
             <div class="menu-header">
                 <h3>筛选选项</h3>
-                <button id="closeMobileMenu" class="mobile-menu-close">&times;</button>
+                <button id="closeMobileMenu" class="mobile-menu-close" type="button" aria-label="关闭筛选">&times;</button>
             </div>
-
-            <!-- 搜索入口放在顶部工具条，抽屉只保留高级筛选项。 -->
 
             <div class="menu-section">
                 <div class="menu-label">时间范围</div>
-                <div class="grid-3" id="mobileTimeOptions">
-                </div>
+                <div class="grid-3" id="mobileTimeOptions"></div>
                 <div id="mobileDateRange" class="flex-row mobile-date-range is-hidden">
-                    <input type="date" id="mobileStartDate" class="input-text flex-fill input-compact">
+                    <input type="date" id="mobileStartDate" class="input-text flex-fill input-compact" aria-label="开始日期">
                     <span class="text-muted-inline">-</span>
-                    <input type="date" id="mobileEndDate" class="input-text flex-fill input-compact">
-                </div>
-            </div>
-
-            <div class="menu-section is-hidden">
-                <div class="menu-label">领域筛选</div>
-                <div id="mobileCategoryContainer" class="ms-container full-width">
+                    <input type="date" id="mobileEndDate" class="input-text flex-fill input-compact" aria-label="结束日期">
                 </div>
             </div>
 
             <div class="menu-section">
                 <div class="menu-label">地区筛选</div>
-                <div id="mobileRegionContainer" class="ms-container full-width">
-                </div>
+                <div id="mobileRegionContainer" class="ms-container full-width"></div>
             </div>
 
             <div class="menu-section">
                 <div class="menu-label">来源筛选</div>
-                <div id="mobileSourceContainer" class="ms-container full-width">
-                </div>
+                <div id="mobileSourceContainer" class="ms-container full-width"></div>
             </div>
 
             <div class="menu-section">
                 <div class="menu-label">排序方式</div>
-                <div class="flex-row segmented">
-                    <span class="segmented-indicator"></span>
-                    <button class="btn-filter flex-1" data-sort="date" id="mobileSortDate">最新优先</button>
-                    <button class="btn-filter flex-1" data-sort="heat" id="mobileSortHeat">热度优先</button>
+                <div class="flex-row">
+                    <button class="btn-filter flex-1" type="button" data-sort="date" id="mobileSortDate">最新优先</button>
+                    <button class="btn-filter flex-1" type="button" data-sort="heat" id="mobileSortHeat">热度优先</button>
                 </div>
             </div>
 
-            <button id="applyMobileFilter" class="btn-primary">确认筛选</button>
+            <button id="applyMobileFilter" class="btn-primary" type="button">确认筛选</button>
         </div>
     </div>
 
     <div class="container">
         <!-- 分类标签 -->
-        <div id="categoryTabs" class="category-tabs-container">
-        </div>
+        <div id="categoryTabs" class="category-tabs-container" role="tablist" aria-label="新闻分类"></div>
 
         <!-- 移动端顶部工具条 -->
         <div class="mobile-top-bar">
             <div class="mobile-search-group">
-                <input type="text" id="mobileTopSearchInput" placeholder="搜索新闻 (支持语义)...">
-                <button class="btn-icon-search" id="mobileTopSearchBtn">搜索</button>
+                <input type="search" id="mobileTopSearchInput" placeholder="搜索新闻、实体或事件线索..." aria-label="搜索新闻">
+                <button class="btn-icon-search" id="mobileTopSearchBtn" type="button">搜索</button>
             </div>
-            <button class="btn-more-filter" id="mobileMoreBtn">筛选</button>
+            <button class="btn-more-filter" id="mobileMoreBtn" type="button">筛选</button>
         </div>
 
         <!-- 桌面端工具条 -->
         <div class="desktop-toolbar">
-            <div class="topics-segmented">
+            <div class="topics-segmented" role="group" aria-label="排序方式">
                 <button class="topics-filter-btn" data-sort="date" id="desktopSortDate" type="button">最新优先</button>
                 <button class="topics-filter-btn" data-sort="heat" id="desktopSortHeat" type="button">热度优先</button>
             </div>
 
-            <select id="desktopTimeSelect" class="select-filter toolbar-time"></select>
+            <select id="desktopTimeSelect" class="toolbar-time" aria-label="时间范围"></select>
             <div id="desktopDateRange" class="toolbar-date-range is-hidden">
-                <input type="date" id="desktopStartDate" class="input-date">
+                <input type="date" id="desktopStartDate" class="input-date" aria-label="开始日期">
                 <span class="date-sep">-</span>
-                <input type="date" id="desktopEndDate" class="input-date">
+                <input type="date" id="desktopEndDate" class="input-date" aria-label="结束日期">
             </div>
 
             <div id="desktopSourceSelect" class="ms-container toolbar-select"></div>
             <div id="desktopRegionSelect" class="ms-container toolbar-select"></div>
 
             <div class="search-box toolbar-search">
-                <input type="text" id="desktopSearchInput" class="input-text search-input-desktop" placeholder="搜索新闻、实体或事件线索...">
+                <input type="search" id="desktopSearchInput" class="input-text" placeholder="搜索新闻、实体或事件线索..." aria-label="搜索新闻">
             </div>
-            <button id="desktopSearchBtn" class="btn-toolbar-action">搜索</button>
-            <button id="desktopResetBtn" class="topics-ghost-btn">重置</button>
+            <button id="desktopSearchBtn" class="btn-toolbar-action" type="button">搜索</button>
+            <button id="desktopResetBtn" class="topics-ghost-btn" type="button">重置</button>
+        </div>
+
+        <!-- 激活筛选条件与结果计数 -->
+        <div id="activeFiltersBar" class="active-filters-bar is-hidden">
+            <div id="activeFiltersChips" class="active-filters-chips"></div>
+            <div id="filterResultMeta" class="filter-result-meta"></div>
         </div>
 
         <!-- 新闻列表 -->
-        <div id="newsList" class="news-list">
-        </div>
+        <div id="newsList" class="news-list"></div>
 
-        <div id="loadingState" class="loading-state">
-            加载中...
-        </div>
+        <div id="loadingState" class="loading-state">加载中...</div>
     </div>
 
     <button id="chatBtn" class="chat-widget-btn" type="button" aria-label="打开 TrendSonar AI 助手" aria-expanded="false">
         <span class="chat-widget-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="none">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
                 <path d="M6.75 17.25C5.65 16.18 5 14.73 5 13.13C5 9.74 7.91 7 11.5 7H12.5C16.09 7 19 9.74 19 13.13C19 16.52 16.09 19.25 12.5 19.25H10.46L7.55 21V18.7C7.26 18.57 6.99 18.42 6.75 17.25Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
                 <path d="M9.25 12.88H9.26M12 12.88H12.01M14.75 12.88H14.76" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
             </svg>
         </span>
+        <span>AI 助手</span>
     </button>
-    <div id="chatWindow" class="chat-window">
+
+    <div id="chatBackdrop" class="chat-drawer-backdrop"></div>
+    <aside id="chatWindow" class="chat-window" role="dialog" aria-modal="false" aria-label="TrendSonar AI 助手">
         <div class="chat-header">
-            <span>TrendSonar AI</span>
+            <span class="chat-header-title">TrendSonar AI</span>
             <div class="chat-header-controls">
-                <button id="modelSwitch" class="chat-switch" type="button" title="点击切换备用 AI">Main</button>
+                <button id="chatNewBtn" class="chat-header-btn" type="button" title="开始新对话">新对话</button>
+                <button id="chatExpandBtn" class="chat-header-btn chat-expand-btn" type="button" title="切换宽屏视图">加宽</button>
+                <button id="modelSwitch" class="chat-switch" type="button" title="点击切换主/备模型">Main</button>
                 <button id="closeChat" class="chat-close" type="button" aria-label="关闭 AI 助手">&times;</button>
             </div>
         </div>
         <div id="chatMessages" class="chat-messages">
-            <div class="message ai">你好！我是 TrendSonar 新闻助手，有什么可以帮你？</div>
+            <div class="message ai">你好！我是 TrendSonar 新闻助手，可以帮你检索热点新闻、分析事件脉络或对比不同来源报道。</div>
         </div>
         <div class="chat-input-area">
             <div class="chat-quick-questions">
-                <div class="chat-chip" data-quick-msg="今天有哪些热点新闻？">今天有哪些热点新闻？</div>
-                <div class="chat-chip" data-quick-msg="昨天发生了什么？">昨天发生了什么？</div>
+                <button type="button" class="chat-chip" data-quick-msg="今天有哪些热点新闻？">今天有哪些热点新闻？</button>
+                <button type="button" class="chat-chip" data-quick-msg="昨天发生了什么？">昨天发生了什么？</button>
+                <button type="button" class="chat-chip" data-quick-msg="最近一周最受关注的行业动态有哪些？">近一周行业动态</button>
             </div>
             <div class="chat-input-row">
-                <input type="text" id="chatInput" class="chat-input" placeholder="输入问题...">
+                <input type="text" id="chatInput" class="chat-input" placeholder="输入问题，按回车发送..." aria-label="向 AI 助手提问">
                 <button id="chatSend" class="chat-send" type="button">发送</button>
                 <button id="chatStop" class="chat-send chat-stop is-hidden" type="button">停止</button>
             </div>
         </div>
-    </div>
+    </aside>
 
-    <div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="detailTitle">
         <div class="news-detail-panel">
             <div class="news-detail-head">
                 <div>
                     <div class="news-detail-kicker">新闻详情</div>
                     <div id="detailTitle" class="news-detail-title"></div>
                 </div>
-                <button id="detailCloseBtn" class="news-detail-close" type="button">×</button>
+                <button id="detailCloseBtn" class="news-detail-close" type="button" aria-label="关闭新闻详情">×</button>
             </div>
             <div id="detailBody" class="news-detail-body">
                 <div class="detail-loading">加载中...</div>
@@ -153,14 +149,14 @@
         </div>
     </div>
 
-    <div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="termAnalysisTitle">
         <div class="term-analysis-panel">
             <div class="term-analysis-head">
                 <div>
                     <div class="term-analysis-kicker">词项分析</div>
                     <div id="termAnalysisTitle" class="term-analysis-title"></div>
                 </div>
-                <button id="termAnalysisCloseBtn" class="term-analysis-close" type="button">×</button>
+                <button id="termAnalysisCloseBtn" class="term-analysis-close" type="button" aria-label="关闭词项分析">×</button>
             </div>
             <div id="termAnalysisBody" class="term-analysis-body">
                 <div class="detail-loading">加载中...</div>

@@ -1,10 +1,8 @@
-// 本文件承载报告页的所有 ECharts 图表渲染、热词云与 AI 综述词项高亮逻辑，便于与报告业务流程解耦。
+// 本文件承载报告页的所有 ECharts 图表渲染、热词云、AI 综述词项高亮及深浅色主题实时重绘逻辑。
 (function (global) {
     "use strict";
 
     const UI = global.TrendSonarUI;
-    const TS_AXIS_COLOR = "rgba(71, 85, 105, 0.76)";
-    const TS_GRID_COLOR = "rgba(148, 163, 184, 0.18)";
 
     let chartTrend = null;
     let chartSource = null;
@@ -13,12 +11,33 @@
     let chartFreqTrend = null;
     let chartSentimentTrend = null;
 
+    // 缓存最近一次图表数据，供切换深浅色主题时无损重绘。
+    const lastPayloads = {
+        trend: null,
+        source: null,
+        sentiment: null,
+        correlation: null,
+        freqTrend: null,
+        sentimentTrend: null
+    };
+
     let clickableTerms = [];
     let negativeTerms = [];
     let positiveTerms = [];
 
     function isMobileScreen() {
         return global.innerWidth < 768;
+    }
+
+    function getTooltipBase(theme) {
+        return {
+            backgroundColor: theme.tooltipBg,
+            borderColor: theme.tooltipBorder,
+            borderWidth: 1,
+            padding: [10, 12],
+            extraCssText: "box-shadow:0 12px 28px rgba(15,23,42,0.16);border-radius:10px;",
+            textStyle: { color: theme.textColor }
+        };
     }
 
     function setSentimentTerms(negList, posList) {
@@ -34,25 +53,9 @@
     }
 
     function styleNodesWithReportContext(nodes) {
-        return (nodes || []).map(function (node) {
-            const tone = getTermToneWithReportContext(node);
-            const palette = UI.TERM_TONE_COLORS[tone] || UI.TERM_TONE_COLORS.entity;
-            const rawSize = Number(node.symbolSize || node.value || 32);
-            const symbolSize = Math.max(26, Math.min(58, rawSize));
-            return Object.assign({}, node, {
-                symbol: UI.buildCooccurrenceSymbol(tone),
-                symbolSize: symbolSize,
-                itemStyle: Object.assign({}, node.itemStyle || {}, {
-                    color: palette.main,
-                    borderColor: palette.stroke,
-                    shadowBlur: 0
-                }),
-                label: Object.assign({}, node.label || {}, {
-                    color: palette.main,
-                    fontWeight: 750
-                })
-            });
-        });
+        return UI.styleCooccurrenceNodes((nodes || []).map(function (node) {
+            return Object.assign({}, node, { sentiment: getTermToneWithReportContext(node) });
+        }));
     }
 
     /**
@@ -93,7 +96,7 @@
                 const span = doc.createElement("span");
                 span.className = "report-clickable-term";
                 span.textContent = match;
-                span.title = "点击查看分析";
+                span.title = "点击查看词项分析";
                 span.dataset.term = match;
                 span.setAttribute("role", "button");
                 span.tabIndex = 0;
@@ -108,6 +111,7 @@
     }
 
     function renderTrendChart(trendData) {
+        lastPayloads.trend = trendData;
         if (chartTrend) chartTrend.dispose();
         const el = document.getElementById("chartTrend");
         if (!el || !global.echarts) return;
@@ -118,6 +122,7 @@
             return;
         }
 
+        const theme = UI.getChartTheme();
         const series = [];
         const legendData = [];
         const isMobile = isMobileScreen();
@@ -128,7 +133,7 @@
                     itemStyle: Object.assign({}, s.itemStyle || {}, {
                         color: UI.TS_CHART_COLORS[idx % UI.TS_CHART_COLORS.length],
                         borderRadius: 0,
-                        opacity: 0.9
+                        opacity: 0.92
                     }),
                     barMaxWidth: 28,
                     emphasis: { focus: "series" }
@@ -141,7 +146,7 @@
                 type: "bar",
                 data: trendData.counts,
                 barMaxWidth: 28,
-                itemStyle: { color: UI.TS_COUNT_COLOR, borderRadius: [4, 4, 0, 0], opacity: 0.9 }
+                itemStyle: { color: UI.TS_COUNT_COLOR, borderRadius: [4, 4, 0, 0], opacity: 0.92 }
             });
             legendData.push("文章数");
         } else {
@@ -164,27 +169,19 @@
         }
 
         chartTrend.setOption({
-            tooltip: {
+            tooltip: Object.assign({
                 trigger: "axis",
-                backgroundColor: "rgba(255,255,255,0.98)",
-                borderColor: "rgba(15,23,42,0.1)",
-                borderWidth: 1,
-                padding: [10, 12],
-                extraCssText: "box-shadow:0 12px 30px rgba(15,23,42,0.12);border-radius:12px;",
-                textStyle: { color: "#334155" },
                 formatter: function (params) {
                     if (!Array.isArray(params) || !params.length) return "";
                     let res = UI.escapeHtml(params[0].name) + "<br/>";
                     params.forEach(function (item) {
                         let val = item.value;
-                        if (item.seriesName === "平均热度" && typeof val === "number") {
-                            val = val.toFixed(2);
-                        }
+                        if (item.seriesName === "平均热度" && typeof val === "number") val = val.toFixed(2);
                         res += item.marker + " " + UI.escapeHtml(item.seriesName) + ": " + UI.escapeHtml(val) + "<br/>";
                     });
                     return res;
                 }
-            },
+            }, getTooltipBase(theme)),
             legend: {
                 data: legendData,
                 bottom: 0,
@@ -192,26 +189,25 @@
                 icon: "roundRect",
                 itemWidth: 10,
                 itemHeight: 7,
-                textStyle: { color: TS_AXIS_COLOR, fontWeight: 600, fontSize: 11 },
-                padding: isMobile ? [5, 10] : 5
+                textStyle: { color: theme.axisColor, fontWeight: 600, fontSize: 11 }
             },
             grid: {
-                top: 18,
+                top: 16,
                 bottom: isMobile ? "18%" : "14%",
-                left: isMobile ? "2%" : "3%",
-                right: isMobile ? "2%" : "3%",
+                left: "2%",
+                right: "2%",
                 containLabel: true
             },
             xAxis: {
                 type: "category",
                 data: trendData.dates || [],
-                axisLine: { lineStyle: { color: "#e2e8f0" } },
+                axisLine: { lineStyle: { color: theme.gridColor } },
                 axisTick: { show: false },
-                axisLabel: { color: "#64748b", rotate: isMobile ? 45 : 0, interval: isMobile ? "auto" : 0 }
+                axisLabel: { color: theme.axisColor, rotate: isMobile ? 45 : 0, interval: isMobile ? "auto" : 0 }
             },
             yAxis: [
-                { type: "value", name: "", axisLabel: { color: TS_AXIS_COLOR }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { type: "dashed", color: TS_GRID_COLOR } } },
-                { type: "value", name: "", axisLabel: { color: TS_AXIS_COLOR }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } }
+                { type: "value", axisLabel: { color: theme.axisColor }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } } },
+                { type: "value", axisLabel: { color: theme.axisColor }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } }
             ],
             color: UI.TS_CHART_COLORS,
             series: series
@@ -237,16 +233,12 @@
         });
 
         const isMobile = isMobileScreen();
-        const minSize = isMobile ? 0.76 : 0.82;
-        const maxSize = isMobile ? 1.35 : 1.72;
+        const minSize = isMobile ? 0.78 : 0.84;
+        const maxSize = isMobile ? 1.32 : 1.65;
         const maxWords = isMobile ? 45 : 72;
 
         const displayWords = words.slice().sort(function (a, b) { return b.value - a.value; }).slice(0, maxWords);
-        clickableTerms = displayWords
-            .map(function (w) { return String(w.name || "").trim(); })
-            .filter(Boolean)
-            .slice(0, 80);
-
+        clickableTerms = displayWords.map(function (w) { return String(w.name || "").trim(); }).filter(Boolean).slice(0, 80);
         negativeTerms.forEach(function (term) {
             if (term && !clickableTerms.includes(term)) clickableTerms.push(term);
         });
@@ -258,109 +250,122 @@
 
         const frag = document.createDocumentFragment();
         displayWords.forEach(function (w) {
-            const span = document.createElement("span");
-            span.className = "cloud-tag report-clickable-term tone-" + getTermToneWithReportContext(w);
-            span.textContent = w.name;
-            span.title = "点击查看分析";
-            span.dataset.term = w.name;
-            span.setAttribute("role", "button");
-            span.tabIndex = 0;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "cloud-tag report-clickable-term tone-" + getTermToneWithReportContext(w);
+            btn.textContent = w.name;
+            btn.title = "点击查看词项分析";
+            btn.dataset.term = w.name;
             let size = minSize;
             if (maxVal > minVal) {
                 size = minSize + ((w.value - minVal) / (maxVal - minVal)) * (maxSize - minSize);
             }
-            span.style.fontSize = size + "rem";
-            frag.appendChild(span);
+            btn.style.fontSize = size + "rem";
+            frag.appendChild(btn);
         });
         container.appendChild(frag);
     }
 
+    /**
+     * 媒体来源分布使用水平 Top 10 柱状图，避免来源众多时饼图标签重叠截断。
+     */
     function renderSourceChart(sourceData) {
+        lastPayloads.source = sourceData;
         if (chartSource) chartSource.dispose();
         const el = document.getElementById("chartSource");
         if (!el || !global.echarts) return;
+        const rows = (sourceData || []).slice()
+            .sort(function (a, b) { return Number(b.value || 0) - Number(a.value || 0); })
+            .slice(0, 10)
+            .reverse();
+        if (!rows.length) {
+            el.innerHTML = '<div class="analysis-empty">暂无来源数据</div>';
+            chartSource = null;
+            return;
+        }
+        el.innerHTML = "";
         chartSource = global.echarts.init(el);
-        const isMobile = isMobileScreen();
+        const theme = UI.getChartTheme();
 
         chartSource.setOption({
-            color: UI.TS_CHART_COLORS,
-            tooltip: {
-                trigger: "item",
-                backgroundColor: "rgba(255,255,255,0.98)",
-                borderColor: "rgba(15,23,42,0.1)",
-                padding: [10, 12],
-                extraCssText: "box-shadow:0 12px 30px rgba(15,23,42,0.12);border-radius:12px;"
+            tooltip: Object.assign({ trigger: "axis", axisPointer: { type: "shadow" } }, getTooltipBase(theme)),
+            grid: { left: 8, right: 28, top: 8, bottom: 10, containLabel: true },
+            xAxis: {
+                type: "value",
+                axisLabel: { color: theme.axisColor },
+                splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } }
             },
-            legend: {
-                show: isMobile,
-                type: "scroll",
-                orient: "horizontal",
-                left: "center",
-                bottom: 0,
-                icon: "circle",
-                itemWidth: 8,
-                itemHeight: 8,
-                textStyle: { color: TS_AXIS_COLOR, fontWeight: 600, fontSize: 11 }
+            yAxis: {
+                type: "category",
+                data: rows.map(function (r) { return r.name; }),
+                axisLabel: { color: theme.textColor, fontSize: 12, width: 100, overflow: "truncate" },
+                axisLine: { lineStyle: { color: theme.gridColor } },
+                axisTick: { show: false }
             },
             series: [{
-                name: "来源",
-                type: "pie",
-                radius: isMobile ? ["44%", "68%"] : ["40%", "62%"],
-                center: isMobile ? ["50%", "42%"] : ["50%", "48%"],
-                minAngle: 8,
-                data: sourceData || [],
-                itemStyle: { borderRadius: 8, borderColor: "#fff", borderWidth: 4 },
-                label: { show: !isMobile, color: "#334155", fontSize: 11, fontWeight: 700, formatter: "{b}\n{d}%" },
-                labelLine: { show: !isMobile, smooth: true, length: 18, length2: 12, lineStyle: { color: "rgba(100, 116, 139, 0.5)" } },
-                emphasis: { scale: true, scaleSize: 4 }
+                name: "报道数",
+                type: "bar",
+                barMaxWidth: 20,
+                label: { show: true, position: "right", color: theme.axisColor, fontSize: 11 },
+                data: rows.map(function (r, idx) {
+                    return {
+                        value: Number(r.value || 0),
+                        itemStyle: {
+                            color: UI.TS_CHART_COLORS[idx % UI.TS_CHART_COLORS.length],
+                            borderRadius: [0, 6, 6, 0]
+                        }
+                    };
+                })
             }]
         });
     }
 
     function renderSentimentChart(sentimentData) {
+        lastPayloads.sentiment = sentimentData;
         if (chartSentiment) chartSentiment.dispose();
         const el = document.getElementById("chartSentiment");
         if (!el || !global.echarts) return;
         chartSentiment = global.echarts.init(el);
         const isMobile = isMobileScreen();
+        const theme = UI.getChartTheme();
 
         chartSentiment.setOption({
             color: ["#10b981", "#f59e0b", "#ef4444"],
-            tooltip: {
-                trigger: "item",
-                backgroundColor: "rgba(255,255,255,0.98)",
-                borderColor: "rgba(15,23,42,0.1)",
-                padding: [10, 12],
-                extraCssText: "box-shadow:0 12px 30px rgba(15,23,42,0.12);border-radius:12px;"
-            },
+            tooltip: Object.assign({ trigger: "item" }, getTooltipBase(theme)),
             legend: {
                 bottom: "0%",
                 icon: "circle",
                 itemWidth: 8,
                 itemHeight: 8,
-                textStyle: { color: TS_AXIS_COLOR, fontWeight: 600, fontSize: 11 }
+                textStyle: { color: theme.axisColor, fontWeight: 600, fontSize: 11 }
             },
             series: [{
                 name: "情感",
                 type: "pie",
                 radius: isMobile ? ["44%", "68%"] : ["50%", "74%"],
-                center: ["50%", "42%"],
+                center: ["50%", "44%"],
                 minAngle: 8,
                 avoidLabelOverlap: false,
-                itemStyle: { borderRadius: 8, borderColor: "#fff", borderWidth: 4 },
+                itemStyle: { borderRadius: 8, borderColor: theme.pieBorder, borderWidth: 3 },
                 label: { show: false, position: "center" },
-                emphasis: { label: { show: true, fontSize: isMobile ? "14" : "18", fontWeight: "bold", color: "#0f172a" }, scale: true, scaleSize: 4 },
+                emphasis: {
+                    label: { show: true, fontSize: isMobile ? 14 : 18, fontWeight: "bold", color: theme.textColor },
+                    scale: true,
+                    scaleSize: 4
+                },
                 data: sentimentData || []
             }]
         });
     }
 
     function renderCorrelationChart(data) {
+        lastPayloads.correlation = data;
         if (chartCorrelation) chartCorrelation.dispose();
         const el = document.getElementById("chartCorrelation");
         if (!el || !global.echarts) return;
         chartCorrelation = global.echarts.init(el);
         const isMobile = isMobileScreen();
+        const theme = UI.getChartTheme();
 
         if (!data || !data.nodes || !data.nodes.length) {
             chartCorrelation.clear();
@@ -368,7 +373,7 @@
         }
 
         chartCorrelation.setOption({
-            tooltip: { trigger: "item" },
+            tooltip: Object.assign({ trigger: "item" }, getTooltipBase(theme)),
             series: [{
                 type: "graph",
                 layout: "force",
@@ -377,53 +382,68 @@
                 roam: true,
                 label: { show: !isMobile, position: "right", distance: 8 },
                 force: { repulsion: isMobile ? 100 : 200, edgeLength: isMobile ? 50 : 80 },
-                lineStyle: { color: "rgba(148, 163, 184, 0.48)", width: 1.2, curveness: 0.3 },
-                emphasis: { focus: "adjacency", lineStyle: { width: 2.2, color: "rgba(71, 85, 105, 0.72)" } }
+                lineStyle: { color: theme.edgeColor, width: 1.2, curveness: 0.3 },
+                emphasis: { focus: "adjacency", lineStyle: { width: 2.2, color: theme.edgeEmphasisColor } }
             }]
         });
     }
 
     function renderFreqTrendChart(data) {
+        lastPayloads.freqTrend = data;
         if (chartFreqTrend) chartFreqTrend.dispose();
         const el = document.getElementById("chartFreqTrend");
         if (!el || !global.echarts) return;
         chartFreqTrend = global.echarts.init(el);
         const isMobile = isMobileScreen();
+        const theme = UI.getChartTheme();
         if (!data || !data.series) {
             chartFreqTrend.clear();
             return;
         }
         chartFreqTrend.setOption({
-            tooltip: { trigger: "axis" },
-            legend: { bottom: 0, type: "scroll" },
-            grid: { bottom: isMobile ? "15%" : "10%" },
-            xAxis: { type: "category", data: data.dates || [] },
-            yAxis: { type: "value" },
+            color: UI.TS_CHART_COLORS,
+            tooltip: Object.assign({ trigger: "axis" }, getTooltipBase(theme)),
+            legend: { bottom: 0, type: "scroll", textStyle: { color: theme.axisColor } },
+            grid: { top: 18, left: "3%", right: "4%", bottom: isMobile ? "18%" : "14%", containLabel: true },
+            xAxis: { type: "category", data: data.dates || [], axisLabel: { color: theme.axisColor }, axisLine: { lineStyle: { color: theme.gridColor } } },
+            yAxis: { type: "value", axisLabel: { color: theme.axisColor }, splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } } },
             series: data.series
         });
     }
 
     function renderSentimentTrendChart(data) {
+        lastPayloads.sentimentTrend = data;
         if (chartSentimentTrend) chartSentimentTrend.dispose();
         const el = document.getElementById("chartSentimentTrend");
         if (!el || !global.echarts) return;
         chartSentimentTrend = global.echarts.init(el);
         const isMobile = isMobileScreen();
+        const theme = UI.getChartTheme();
         if (!data || !data.series) {
             chartSentimentTrend.clear();
             return;
         }
         chartSentimentTrend.setOption({
-            tooltip: { trigger: "axis" },
-            legend: { bottom: 0, type: "scroll" },
-            grid: { bottom: isMobile ? "15%" : "10%" },
-            xAxis: { type: "category", data: data.dates || [] },
+            color: UI.TS_CHART_COLORS,
+            tooltip: Object.assign({ trigger: "axis" }, getTooltipBase(theme)),
+            legend: { bottom: 0, type: "scroll", textStyle: { color: theme.axisColor } },
+            grid: { top: 24, left: "3%", right: "4%", bottom: isMobile ? "18%" : "14%", containLabel: true },
+            xAxis: { type: "category", data: data.dates || [], axisLabel: { color: theme.axisColor }, axisLine: { lineStyle: { color: theme.gridColor } } },
             yAxis: [
-                { type: "value", name: "文章数" },
-                { type: "value", name: "情感分", min: 0, max: 100 }
+                { type: "value", name: "文章数", nameTextStyle: { color: theme.axisColor }, axisLabel: { color: theme.axisColor }, splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } } },
+                { type: "value", name: "情感分", min: 0, max: 100, nameTextStyle: { color: theme.axisColor }, axisLabel: { color: theme.axisColor }, splitLine: { show: false } }
             ],
             series: data.series
         });
+    }
+
+    function rerenderForTheme() {
+        if (lastPayloads.trend) renderTrendChart(lastPayloads.trend);
+        if (lastPayloads.source) renderSourceChart(lastPayloads.source);
+        if (lastPayloads.sentiment) renderSentimentChart(lastPayloads.sentiment);
+        if (lastPayloads.correlation) renderCorrelationChart(lastPayloads.correlation);
+        if (lastPayloads.freqTrend) renderFreqTrendChart(lastPayloads.freqTrend);
+        if (lastPayloads.sentimentTrend) renderSentimentTrendChart(lastPayloads.sentimentTrend);
     }
 
     function resizeAll() {
@@ -445,6 +465,7 @@
 
     global.addEventListener("resize", UI.debounce(resizeAll, 180));
     global.addEventListener("pagehide", disposeAll);
+    UI.onThemeChange(rerenderForTheme);
 
     global.TrendSonarReportCharts = {
         setSentimentTerms: setSentimentTerms,

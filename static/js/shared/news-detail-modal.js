@@ -21,6 +21,7 @@
         let detailAbort = null;
         let similarAbort = null;
         let currentNewsId = 0;
+        let lastFocusedEl = null;
 
         function isOpen() {
             return Boolean(modal && modal.classList.contains("show"));
@@ -49,6 +50,10 @@
             if (!otherModal || !otherModal.classList.contains("show")) {
                 document.body.classList.remove("modal-open");
             }
+            if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+                try { lastFocusedEl.focus(); } catch (e) {}
+            }
+            lastFocusedEl = null;
         }
 
         function renderTags(items, emptyText) {
@@ -231,11 +236,12 @@
                     if (typeof opts.onSummaryGenerated === "function") {
                         opts.onSummaryGenerated(id, data.summary);
                     }
+                    UI.showToast("摘要已更新", "success");
                 } catch (err) {
                     if (modalSummary && currentNewsId === id) {
                         modalSummary.innerHTML = prevHtml;
                     }
-                    alert("摘要生成失败：" + ((err && err.message) || "请稍后重试"));
+                    UI.showToast("摘要生成失败：" + ((err && err.message) || "请稍后重试"), "error");
                 }
             }, "生成中...");
         }
@@ -251,12 +257,14 @@
             const otherModal = otherModalId ? document.getElementById(otherModalId) : null;
             const stacked = Boolean(o.replace && otherModal && otherModal.classList.contains("show"));
 
+            if (!isOpen()) lastFocusedEl = document.activeElement;
             titleEl.textContent = "新闻详情";
             bodyEl.innerHTML = '<div class="detail-loading">加载中...</div>';
             modal.classList.add("show");
             modal.classList.toggle("stacked", stacked);
             modal.setAttribute("aria-hidden", "false");
             document.body.classList.add("modal-open");
+            if (closeBtn) closeBtn.focus();
 
             detailAbort = new AbortController();
             try {

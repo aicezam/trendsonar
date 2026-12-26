@@ -1,10 +1,10 @@
-{# 本文件渲染舆情报告页，包括报告生成、指标卡、图表、历史报告和新闻详情弹窗。 #}
+{# 本文件渲染舆情报告页，包括报告生成入口、吸顶分段目录、指标卡、可折叠 AI 综述、多维图表、历史报告抽屉与共享弹窗。 #}
 {% extends "base.html" %}
 {% block title %}{{ settings.APP_NAME }} - 舆情分析报告{% endblock %}
 {% block head %}
     <link rel="stylesheet" href="/static/css/pages/report.css?v={{ settings.VERSION }}">
-    <script src="/static/echarts.min.js"></script>
-    <script src="/static/marked.min.js"></script>
+    <script src="/static/echarts.min.js?v={{ settings.VERSION }}"></script>
+    <script src="/static/marked.min.js?v={{ settings.VERSION }}"></script>
 {% endblock %}
 {% block content %}
 
@@ -18,17 +18,14 @@
     <div class="filter-section">
         <div class="report-hero-copy">
             <div class="report-kicker">AI Report</div>
-            <div class="report-lead">输入关键词或直接生成全网报告，快速查看趋势、情感、来源分布和热点新闻列表。</div>
-
-            <!-- 最近报告 -->
-            <div class="recent-reports" id="recentReportsList">
-            </div>
+            <div class="report-lead">输入关键词或直接生成全网报告，快速查看趋势、情感、来源分布与热点新闻列表。</div>
+            <div class="recent-reports" id="recentReportsList"></div>
         </div>
 
         <div class="report-search-panel">
             <div class="search-bar-wrapper">
                 <div class="input-group">
-                    <input type="text" id="keyword" class="input-text-search" placeholder="输入关键词，例如：人工智能、新能源">
+                    <input type="search" id="keyword" class="input-text-search" placeholder="输入关键词，例如：人工智能、新能源" aria-label="报告分析关键词">
                 </div>
                 <button class="btn-search" id="openSettingsBtn" type="button">生成深度报告</button>
             </div>
@@ -47,9 +44,20 @@
             <div id="historyQuickAccess" class="history-quick-access"></div>
         </div>
         <div class="report-actions">
+            <button id="btnOpenHistory" type="button">历史报告</button>
             <button id="btnBackToGlobal" class="is-hidden" type="button">返回大盘</button>
         </div>
     </div>
+
+    <!-- 吸顶页内导航 -->
+    <nav id="reportToc" class="report-toc is-hidden" aria-label="报告目录">
+        <a href="#metricsSection" class="report-toc-link active">指标概览</a>
+        <a href="#aiSection" class="report-toc-link">AI 综述</a>
+        <a href="#commonCharts" class="report-toc-link">趋势与热词</a>
+        <a href="#sourceSentimentRow" class="report-toc-link">来源与情感</a>
+        <a href="#keywordView" id="tocKeywordLink" class="report-toc-link is-hidden">专项图谱</a>
+        <a href="#tableSection" class="report-toc-link">热门新闻</a>
+    </nav>
 
     <!-- 指标卡片 -->
     <div class="metrics-grid is-hidden" id="metricsSection">
@@ -70,21 +78,25 @@
             <div class="metric-value" id="valSentiment">0</div>
             <div class="metric-sub">0-100 (50=中立)</div>
         </div>
-            <div class="metric-card is-hidden">
-                <div class="metric-label">高危预警数</div>
-                <div class="metric-value text-danger" id="valRisk">0</div>
-            </div>
+        <div class="metric-card is-hidden">
+            <div class="metric-label">高危预警数</div>
+            <div class="metric-value text-danger" id="valRisk">0</div>
+        </div>
         <div class="metric-card is-hidden">
             <div class="metric-label">分析时间跨度</div>
-            <div class="metric-value metric-value-compact" id="valTimeRange">-</div>
+            <div class="metric-value" id="valTimeRange">-</div>
         </div>
     </div>
 
+    <!-- AI 综述 -->
     <div class="analysis-card is-hidden" id="aiSection">
         <div class="chart-header ai-header">
-            <span class="chart-title chart-title-large">AI 舆情智能综述</span>
+            <span class="chart-title">AI 舆情智能综述</span>
         </div>
-        <div class="analysis-content" id="aiContent"></div>
+        <div class="analysis-content markdown-body" id="aiContent"></div>
+        <div id="aiExpandBar" class="analysis-expand-bar is-hidden">
+            <button id="toggleAiExpandBtn" class="btn-link" type="button">展开完整综述</button>
+        </div>
     </div>
 
     <!-- 通用图表 -->
@@ -102,24 +114,24 @@
             <div class="chart-card auto-height">
                 <div class="chart-header">
                     <span class="chart-title">全网舆情热词云</span>
-                    <select class="chart-filter" id="filter-word_cloud" data-chart-type="word_cloud"></select>
+                    <select class="chart-filter" id="filter-word_cloud" data-chart-type="word_cloud" aria-label="热词云领域筛选"></select>
                 </div>
                 <div id="wordCloud" class="word-cloud-container"></div>
             </div>
         </div>
 
-        <div class="chart-row two-cols">
+        <div class="chart-row two-cols" id="sourceSentimentRow">
             <div class="chart-card source-chart-card">
                 <div class="chart-header">
-                    <span class="chart-title">媒体来源分布</span>
-                    <select class="chart-filter" id="filter-source" data-chart-type="source"></select>
+                    <span class="chart-title">媒体来源分布 (Top 10)</span>
+                    <select class="chart-filter" id="filter-source" data-chart-type="source" aria-label="来源分布领域筛选"></select>
                 </div>
                 <div id="chartSource" class="chart-container"></div>
             </div>
             <div class="chart-card sentiment-chart-card">
                 <div class="chart-header">
                     <span class="chart-title">情感倾向占比</span>
-                    <select class="chart-filter" id="filter-sentiment" data-chart-type="sentiment"></select>
+                    <select class="chart-filter" id="filter-sentiment" data-chart-type="sentiment" aria-label="情感占比领域筛选"></select>
                 </div>
                 <div id="chartSentiment" class="chart-container"></div>
             </div>
@@ -159,22 +171,22 @@
     <!-- 热门新闻列表 -->
     <div class="table-card is-hidden" id="tableSection">
         <div class="table-header-wrapper">
-            <span class="chart-title chart-title-medium">热门舆情列表</span>
-            <select class="chart-filter" id="filter-list" data-chart-type="list"></select>
+            <span class="chart-title">热门舆情列表</span>
+            <select class="chart-filter" id="filter-list" data-chart-type="list" aria-label="热门舆情领域筛选"></select>
         </div>
         <div id="hotNewsList" class="news-list"></div>
         <div id="newsPagination" class="pagination"></div>
     </div>
 </div>
 
-<div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true">
+<div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="detailTitle">
     <div class="news-detail-panel">
         <div class="news-detail-head">
             <div>
                 <div class="news-detail-kicker">新闻详情</div>
                 <div id="detailTitle" class="news-detail-title"></div>
             </div>
-            <button id="detailCloseBtn" class="news-detail-close" type="button">×</button>
+            <button id="detailCloseBtn" class="news-detail-close" type="button" aria-label="关闭新闻详情">×</button>
         </div>
         <div id="detailBody" class="news-detail-body">
             <div class="detail-loading">加载中...</div>
@@ -182,14 +194,14 @@
     </div>
 </div>
 
-<div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true">
+<div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="termAnalysisTitle">
     <div class="term-analysis-panel">
         <div class="term-analysis-head">
             <div>
                 <div class="term-analysis-kicker">词项分析</div>
                 <div id="termAnalysisTitle" class="term-analysis-title"></div>
             </div>
-            <button id="termAnalysisCloseBtn" class="term-analysis-close" type="button">×</button>
+            <button id="termAnalysisCloseBtn" class="term-analysis-close" type="button" aria-label="关闭词项分析">×</button>
         </div>
         <div id="termAnalysisBody" class="term-analysis-body">
             <div class="detail-loading">加载中...</div>
@@ -197,76 +209,50 @@
     </div>
 </div>
 
-<!-- 历史报告侧栏 -->
-<div class="history-sidebar" id="historySidebar">
+<!-- 历史报告抽屉（PC 与移动端共用） -->
+<div class="history-backdrop" id="historyBackdrop"></div>
+<aside class="history-sidebar" id="historySidebar" role="dialog" aria-modal="false" aria-label="历史报告">
     <div class="history-header">
         <span id="historyTitle">历史报告</span>
-        <span class="close-history history-close" id="historySidebarClose" role="button" tabindex="0">×</span>
+        <button class="history-close" id="historySidebarClose" type="button" aria-label="关闭历史报告">×</button>
     </div>
     <div class="history-list" id="historyList"></div>
-</div>
+</aside>
 
-<!-- 生成配置弹窗 -->
-<div class="modal-overlay" id="settingsModal" role="dialog" aria-modal="true">
+<!-- 生成配置弹窗（统一复用 MultiSelect） -->
+<div class="modal-overlay" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
     <div class="modal-content">
         <div class="modal-header">
-            <div class="modal-title">生成配置</div>
-            <div class="modal-close" id="closeSettingsBtn" role="button" tabindex="0">&times;</div>
+            <div class="modal-title" id="settingsModalTitle">生成配置</div>
+            <button class="modal-close" id="closeSettingsBtn" type="button" aria-label="关闭生成配置">&times;</button>
         </div>
         <div class="modal-body">
             <div class="form-group">
                 <label class="form-label">时间范围</label>
                 <div class="inline-date-range">
-                    <input type="date" id="startDate" class="form-control">
+                    <input type="date" id="startDate" class="form-control" aria-label="开始日期">
                     <span class="text-muted-inline">至</span>
-                    <input type="date" id="endDate" class="form-control">
+                    <input type="date" id="endDate" class="form-control" aria-label="结束日期">
                 </div>
             </div>
 
             <div class="form-group">
-                <label class="form-label">领域/分类</label>
-                <div class="custom-select" id="domainSelect">
-                    <div class="select-trigger" data-select-trigger="domain" role="button" tabindex="0">
-                        <span id="domainTriggerText">选择领域 (全部)</span>
-                        <span class="select-caret">▼</span>
-                    </div>
-                    <div class="select-options">
-                        <label><input type="checkbox" id="cat-all" value="all" checked> <strong>全部</strong></label>
-                        <div id="domainOptionsList"></div>
-                    </div>
-                </div>
+                <label class="form-label">领域/分类（不选则默认全部）</label>
+                <div id="domainSelect" class="ms-container full-width"></div>
             </div>
 
             <div class="form-group">
-                <label class="form-label">地区 (可选)</label>
-                <div class="custom-select" id="regionSelect">
-                    <div class="select-trigger" data-select-trigger="region" role="button" tabindex="0">
-                        <span id="regionTriggerText">选择地区 (全部)</span>
-                        <span class="select-caret">▼</span>
-                    </div>
-                    <div class="select-options">
-                        <label><input type="checkbox" id="reg-all" value="all" checked> <strong>全部</strong></label>
-                        <div id="regionOptionsList"></div>
-                    </div>
-                </div>
+                <label class="form-label">地区（可选）</label>
+                <div id="regionSelect" class="ms-container full-width"></div>
             </div>
 
             <div class="form-group">
-                <label class="form-label">媒体来源 (可选)</label>
-                <div class="custom-select" id="sourceSelect">
-                    <div class="select-trigger" data-select-trigger="source" role="button" tabindex="0">
-                        <span id="sourceTriggerText">选择来源 (全部)</span>
-                        <span class="select-caret">▼</span>
-                    </div>
-                    <div class="select-options">
-                        <label><input type="checkbox" id="src-all" value="all" checked> <strong>全部</strong></label>
-                        <div id="sourceOptionsList"></div>
-                    </div>
-                </div>
+                <label class="form-label">媒体来源（可选）</label>
+                <div id="sourceSelect" class="ms-container full-width"></div>
             </div>
 
             <div class="form-group">
-                <label class="form-label">分析数据量 (Top N)</label>
+                <label class="form-label" for="limitSelect">分析数据量 (Top N)</label>
                 <select id="limitSelect" class="form-control">
                     <option value="50">Top 50 (快速)</option>
                     <option value="100">Top 100</option>
@@ -284,11 +270,10 @@
 </div>
 
 <!-- 后台任务通知 -->
-<div id="bgNotification" class="bg-notification is-hidden">
+<div id="bgNotification" class="bg-notification is-hidden" role="status">
     <div class="bg-notification-title">报告正在后台生成</div>
     <div class="bg-notification-desc">
-        系统正在进行深度分析，这可能需要 1-2 分钟。<br>
-        您可以继续浏览或离开页面，生成完成后将自动加载，或在历史记录中查看。
+        系统正在进行深度分析，可能需要 1-2 分钟。生成完成后将自动加载，或在历史记录中查看。
     </div>
     <div class="bg-notification-row">
         <span id="pollingStatus">正在处理...</span>
@@ -299,6 +284,7 @@
 {% endblock %}
 {% block scripts %}
 <script id="page-data" type="application/json">{{ {"newsCategories": settings.NEWS_CATEGORIES, "isAdmin": authed} | tojson }}</script>
+<script src="/static/js/shared/multi-select.js?v={{ settings.VERSION }}"></script>
 <script src="/static/js/shared/term-analysis-modal.js?v={{ settings.VERSION }}"></script>
 <script src="/static/js/shared/news-detail-modal.js?v={{ settings.VERSION }}"></script>
 <script src="/static/js/pages/report-charts.js?v={{ settings.VERSION }}"></script>

@@ -18,9 +18,11 @@
         const defaultRange = opts.defaultRange || "year";
 
         let activeState = { term: "", range: defaultRange };
+        let lastData = null;
         let abortController = null;
         let requestSeq = 0;
         let renderTimer = null;
+        let lastFocusedEl = null;
         const cache = new Map();
         const CACHE_LIMIT = 12;
 
@@ -96,6 +98,10 @@
             if (!otherModal || !otherModal.classList.contains("show")) {
                 document.body.classList.remove("modal-open");
             }
+            if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+                try { lastFocusedEl.focus(); } catch (e) {}
+            }
+            lastFocusedEl = null;
         }
 
         function renderShell(loading) {
@@ -147,7 +153,14 @@
         }
 
         function renderCharts(data) {
-            if (!global.echarts) return;
+            if (!global.echarts || !data) return;
+            const theme = UI.getChartTheme();
+            const tooltipStyle = {
+                backgroundColor: theme.tooltipBg,
+                borderColor: theme.tooltipBorder,
+                borderWidth: 1,
+                textStyle: { color: theme.textColor }
+            };
             const trendEl = document.getElementById("termTrendChart");
             if (trendEl) {
                 if (chartTrend) chartTrend.dispose();
@@ -155,13 +168,13 @@
                 const trend = data.trend || {};
                 chartTrend.setOption({
                     color: [UI.TS_COUNT_COLOR, UI.TS_HEAT_COLOR],
-                    tooltip: { trigger: "axis" },
-                    legend: { bottom: 0 },
-                    grid: { left: 42, right: 44, top: 46, bottom: 48 },
-                    xAxis: { type: "category", data: trend.dates || [] },
+                    tooltip: Object.assign({ trigger: "axis" }, tooltipStyle),
+                    legend: { bottom: 0, textStyle: { color: theme.axisColor } },
+                    grid: { left: 42, right: 44, top: 44, bottom: 44 },
+                    xAxis: { type: "category", data: trend.dates || [], axisLabel: { color: theme.axisColor }, axisLine: { lineStyle: { color: theme.gridColor } } },
                     yAxis: [
-                        { type: "value", name: "报道量", nameGap: 12 },
-                        { type: "value", name: "热度", nameGap: 12 }
+                        { type: "value", name: "报道量", nameGap: 12, nameTextStyle: { color: theme.axisColor }, axisLabel: { color: theme.axisColor }, splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } } },
+                        { type: "value", name: "热度", nameGap: 12, nameTextStyle: { color: theme.axisColor }, axisLabel: { color: theme.axisColor }, splitLine: { show: false } }
                     ],
                     series: [
                         { name: "报道量", type: "bar", data: trend.count || [], itemStyle: { color: UI.TS_COUNT_COLOR, borderRadius: [5, 5, 0, 0] } },
@@ -177,10 +190,11 @@
                 const st = data.sentiment_trend || {};
                 chartSentiment.setOption({
                     color: UI.TS_CHART_COLORS,
-                    tooltip: { trigger: "axis" },
-                    grid: { left: 40, right: 24, top: 32, bottom: 42 },
-                    xAxis: { type: "category", data: st.dates || [] },
-                    yAxis: { type: "value", min: 0, max: 100 },
+                    tooltip: Object.assign({ trigger: "axis" }, tooltipStyle),
+                    legend: { bottom: 0, textStyle: { color: theme.axisColor } },
+                    grid: { left: 40, right: 24, top: 28, bottom: 42 },
+                    xAxis: { type: "category", data: st.dates || [], axisLabel: { color: theme.axisColor }, axisLine: { lineStyle: { color: theme.gridColor } } },
+                    yAxis: { type: "value", min: 0, max: 100, axisLabel: { color: theme.axisColor }, splitLine: { lineStyle: { type: "dashed", color: theme.gridColor } } },
                     series: st.series || []
                 });
             }
@@ -192,7 +206,7 @@
                 const co = data.cooccurrence || {};
                 const nodes = UI.styleCooccurrenceNodes(co.nodes || []);
                 chartCooccurrence.setOption({
-                    tooltip: { trigger: "item" },
+                    tooltip: Object.assign({ trigger: "item" }, tooltipStyle),
                     series: [{
                         type: "graph",
                         layout: "force",
@@ -201,8 +215,8 @@
                         links: co.links || [],
                         label: { show: !isMobileScreen(), position: "right", distance: 8 },
                         force: { repulsion: 180, edgeLength: 70 },
-                        lineStyle: { color: "rgba(148, 163, 184, 0.48)", width: 1.2, curveness: 0.25 },
-                        emphasis: { focus: "adjacency", lineStyle: { width: 2.2, color: "rgba(71, 85, 105, 0.72)" } }
+                        lineStyle: { color: theme.edgeColor, width: 1.2, curveness: 0.25 },
+                        emphasis: { focus: "adjacency", lineStyle: { width: 2.2, color: theme.edgeEmphasisColor } }
                     }]
                 });
             }
@@ -210,6 +224,7 @@
 
         function renderData(data, currentSeq, extraOpts) {
             if (!modal || !isOpen() || currentSeq !== requestSeq) return;
+            lastData = data;
             const summary = data.summary || {};
             const status = bodyEl ? bodyEl.querySelector(".term-analysis-status") : null;
             if (status) {
@@ -251,9 +266,11 @@
             }
             renderShell(true);
             if (openModal || !isOpen()) {
+                if (!isOpen()) lastFocusedEl = document.activeElement;
                 modal.classList.add("show");
                 modal.setAttribute("aria-hidden", "false");
                 document.body.classList.add("modal-open");
+                if (closeBtn) closeBtn.focus();
             }
 
             try {
@@ -329,6 +346,9 @@
 
         global.addEventListener("resize", UI.debounce(resizeCharts, 180));
         global.addEventListener("pagehide", disposeCharts);
+        UI.onThemeChange(function () {
+            if (isOpen() && lastData) renderCharts(lastData);
+        });
 
         return {
             open: open,

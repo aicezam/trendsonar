@@ -97,7 +97,12 @@ async def lifespan(app: FastAPI):
                 await scheduler_task
             except asyncio.CancelledError:
                 pass
-        if hasattr(crawler_service, "close_http_session"):
+        if hasattr(crawler_service, "close"):
+            try:
+                await crawler_service.close()
+            except Exception:
+                pass
+        elif hasattr(crawler_service, "close_http_session"):
             try:
                 await crawler_service.close_http_session()
             except Exception:

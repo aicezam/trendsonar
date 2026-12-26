@@ -137,7 +137,7 @@ BUILTIN_AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_crawl_page",
         "title": "网页正文抓取",
-        "description": "使用轻量抓取、Crawl4AI 和 Playwright 兜底读取公开网页正文。",
+        "description": "使用 curl_cffi + Trafilatura 静态直取与复用 Playwright 浏览器池兜底读取公开网页正文。",
         "kind": "builtin",
         "enabled": True,
         "safe_to_test": True,

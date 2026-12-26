@@ -1,4 +1,5 @@
 // 本文件承载专题列表页的筛选、分页和管理交互逻辑。
+const UI = window.TrendSonarUI;
 const topicsPageDataEl = document.getElementById("page-data");
 const topicsPageData = topicsPageDataEl ? JSON.parse(topicsPageDataEl.textContent || "{}") : {};
 const IS_ADMIN = !!topicsPageData.isAdmin;
@@ -31,15 +32,10 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
     };
     const els = {
         mobileFilter: document.getElementById("mobileTopicFilter"),
-        desktopFilter: document.getElementById("desktopTopicFilter"),
-        openDesktopFilter: document.getElementById("openDesktopFilter"),
-        closeDesktopFilter: document.getElementById("closeDesktopFilter"),
-        applyDesktopFilter: document.getElementById("applyDesktopFilter"),
         openMobileFilter: document.getElementById("openMobileFilter"),
         closeMobileFilter: document.getElementById("closeMobileFilter"),
         applyMobileFilter: document.getElementById("applyMobileFilter"),
         resetMobileFilter: document.getElementById("resetMobileFilter"),
-        resetDesktopFilter: document.getElementById("resetDesktopFilter"),
         resetToolbarFilter: document.getElementById("resetToolbarFilter"),
         refreshTopicsBtn: document.getElementById("refreshTopicsBtn"),
         refreshMobileTopicsBtn: document.getElementById("refreshMobileTopicsBtn"),
@@ -52,19 +48,14 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         desktopSearchInput: document.getElementById("desktopSearchInput"),
         mobileTimeOptions: document.getElementById("mobileTimeOptions"),
         desktopTimeSelect: document.getElementById("desktopTimeSelect"),
-        drawerTimeSelect: document.getElementById("drawerTimeSelect"),
         mobileDateRange: document.getElementById("mobileDateRange"),
         desktopDateRange: document.getElementById("desktopDateRange"),
-        drawerDateRange: document.getElementById("drawerDateRange"),
         mobileStartDate: document.getElementById("mobileStartDate"),
         mobileEndDate: document.getElementById("mobileEndDate"),
         desktopStartDate: document.getElementById("desktopStartDate"),
         desktopEndDate: document.getElementById("desktopEndDate"),
-        drawerStartDate: document.getElementById("drawerStartDate"),
-        drawerEndDate: document.getElementById("drawerEndDate"),
         mobileHeatSelect: document.getElementById("mobileHeatSelect"),
         desktopHeatSelect: document.getElementById("desktopHeatSelect"),
-        drawerHeatSelect: document.getElementById("drawerHeatSelect"),
         mobileRegionContainer: document.getElementById("mobileRegionContainer"),
         desktopRegionSelect: document.getElementById("desktopRegionSelect"),
         sortBtns: {
@@ -179,18 +170,13 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
             btn.classList.toggle("active", btn.dataset.val === state.filter.dateOption);
         }
         els.desktopTimeSelect.value = state.filter.dateOption;
-        els.drawerTimeSelect.value = state.filter.dateOption;
 
         els.mobileStartDate.value = state.filter.startDate;
         els.mobileEndDate.value = state.filter.endDate;
         els.desktopStartDate.value = state.filter.startDate;
         els.desktopEndDate.value = state.filter.endDate;
-        els.drawerStartDate.value = state.filter.startDate;
-        els.drawerEndDate.value = state.filter.endDate;
         els.mobileHeatSelect.value = state.filter.minHeat || "0";
         els.desktopHeatSelect.value = state.filter.minHeat || "0";
-        els.drawerHeatSelect.value = state.filter.minHeat || "0";
-        if (els.drawerDateRange) els.drawerDateRange.classList.toggle("is-hidden", !showRange);
 
         Object.values(els.sortBtns).forEach(btn => {
             btn.classList.toggle("active", btn.dataset.sort === state.filter.sortBy);
@@ -235,11 +221,9 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         });
 
         els.desktopTimeSelect.innerHTML = "";
-        els.drawerTimeSelect.innerHTML = "";
         TIME_OPTIONS.forEach(opt => {
             const item = el("option", { value: opt.value, text: opt.label });
             els.desktopTimeSelect.appendChild(item);
-            els.drawerTimeSelect.appendChild(el("option", { value: opt.value, text: opt.label }));
         });
     }
 
@@ -253,7 +237,7 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         els.categoryTabs.innerHTML = "";
         categories.forEach(cat => {
             const val = cat === "全部" ? "all" : cat;
-            const btn = el("div", { class: "category-tab-item", text: cat, "data-category": val });
+            const btn = el("button", { type: "button", role: "tab", class: "category-tab-item", text: cat, "data-category": val });
             btn.onclick = () => {
                 state.filter.category = val;
                 syncFilterUI();
@@ -275,6 +259,7 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
             msRegion = new MultiSelect(els.desktopRegionSelect, "全部地区", options, state.filter.region, (val) => {
                 state.filter.region = val;
                 if (msMobileRegion) msMobileRegion.updateSelected(val);
+                loadTopics(1);
             });
             msMobileRegion = new MultiSelect(els.mobileRegionContainer, "全部地区", options, state.filter.region, (val) => {
                 state.filter.region = val;
@@ -292,17 +277,8 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         els.mobileFilter.onclick = (e) => {
             if (e.target === els.mobileFilter) els.mobileFilter.classList.remove("show");
         };
-        els.openDesktopFilter.onclick = () => els.desktopFilter.classList.add("show");
-        els.closeDesktopFilter.onclick = () => els.desktopFilter.classList.remove("show");
-        els.desktopFilter.onclick = (e) => {
-            if (e.target === els.desktopFilter) els.desktopFilter.classList.remove("show");
-        };
         els.resetMobileFilter.onclick = () => {
             els.mobileFilter.classList.remove("show");
-            resetFilters();
-        };
-        els.resetDesktopFilter.onclick = () => {
-            els.desktopFilter.classList.remove("show");
             resetFilters();
         };
         els.resetToolbarFilter.onclick = resetFilters;
@@ -323,21 +299,14 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         els.mobileSearchBtn.onclick = () => runSearch(els.mobileSearchInput.value);
 
         els.desktopTimeSelect.onchange = (e) => setTimeOption(e.target.value);
-        els.drawerTimeSelect.onchange = (e) => setTimeOption(e.target.value);
         els.mobileHeatSelect.onchange = (e) => {
             state.filter.minHeat = e.target.value;
             els.desktopHeatSelect.value = state.filter.minHeat;
-            els.drawerHeatSelect.value = state.filter.minHeat;
         };
         els.desktopHeatSelect.onchange = (e) => {
             state.filter.minHeat = e.target.value;
             els.mobileHeatSelect.value = state.filter.minHeat;
-            els.drawerHeatSelect.value = state.filter.minHeat;
             loadTopics(1);
-        };
-        els.drawerHeatSelect.onchange = (e) => {
-            state.filter.minHeat = e.target.value;
-            syncFilterUI();
         };
 
         const onDateChange = (e, field) => {
@@ -351,8 +320,6 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         els.mobileEndDate.onchange = (e) => onDateChange(e, "endDate");
         els.desktopStartDate.onchange = (e) => onDateChange(e, "startDate");
         els.desktopEndDate.onchange = (e) => onDateChange(e, "endDate");
-        els.drawerStartDate.onchange = (e) => onDateChange(e, "startDate");
-        els.drawerEndDate.onchange = (e) => onDateChange(e, "endDate");
 
         Object.values(els.sortBtns).forEach(btn => {
             btn.onclick = () => setSort(btn.dataset.sort);
@@ -364,12 +331,6 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
             els.mobileFilter.classList.remove("show");
             loadTopics(1);
         };
-        els.applyDesktopFilter.onclick = () => {
-            state.filter.q = els.desktopSearchInput.value.trim();
-            els.mobileSearchInput.value = state.filter.q;
-            els.desktopFilter.classList.remove("show");
-            loadTopics(1);
-        };
 
         document.addEventListener("click", (e) => {
             if (!e.target.closest(".ms-container")) {
@@ -379,70 +340,71 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
         document.addEventListener("keydown", (e) => {
             if (e.key === "Escape") {
                 els.mobileFilter.classList.remove("show");
-                els.desktopFilter.classList.remove("show");
             }
         });
     }
 
     async function deleteTopic(e, id, name) {
         e.stopPropagation();
-        if (!confirm(`确定要删除专题 "${name}" 吗？此操作不可恢复。`)) return;
+        const confirmed = await UI.showConfirm({
+            title: "删除专题",
+            message: `确定要删除专题「${name}」吗？此操作不可恢复。`,
+            confirmText: "确认删除",
+            danger: true
+        });
+        if (!confirmed) return;
 
         try {
             const resp = await fetch(`/api/topics/${id}`, { method: "DELETE" });
             if (!resp.ok) throw new Error("删除失败");
-            loadTopics(); // 刷新列表
+            UI.showToast("专题已删除", "success");
+            loadTopics();
         } catch (err) {
-            alert("删除失败: " + err.message);
+            UI.showToast("删除失败：" + err.message, "error");
         }
     }
 
     async function manualCreateTopic() {
-        const name = prompt("【手动创建专题】\n\n注意：\n1. 创建后系统将立即在后台扫描过去几天的新闻进行匹配。\n2. 专题名称越精准，匹配效果越好。\n\n请输入新专题名称（如：俄乌冲突事件全纪录）：");
+        const name = await UI.showPrompt({
+            title: "手动创建专题",
+            message: "创建后系统将立即在后台扫描近期新闻进行向量匹配，名称越精准匹配效果越好。",
+            placeholder: "例如：人工智能监管政策进展",
+            confirmText: "创建专题",
+            minLength: 2
+        });
         if (!name) return;
-        if (name.trim().length < 2) {
-            alert("名称太短");
-            return;
-        }
 
-        try {
-            document.getElementById("addTopicBtn").disabled = true;
-            document.getElementById("addTopicBtn").textContent = "创建中...";
-
-            const resp = await fetch("/api/topics/manual_create", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: name.trim() })
-            });
-
-            if (!resp.ok) {
-                const err = await resp.json();
-                throw new Error(err.detail || "请求失败");
+        const btn = document.getElementById("addTopicBtn");
+        return UI.withBusyButton(btn, async () => {
+            try {
+                const resp = await fetch("/api/topics/manual_create", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name: name.trim() })
+                });
+                if (!resp.ok) {
+                    const err = await resp.json().catch(() => ({}));
+                    throw new Error(err.detail || "请求失败");
+                }
+                UI.showToast("专题已创建，系统正在后台扫描相关新闻，稍后刷新查看结果。", "success", 4500);
+                loadTopics();
+            } catch (e) {
+                UI.showToast("创建失败：" + e.message, "error");
             }
-
-            alert("专题创建成功。\n\n系统正在后台根据新专题名称和向量扫描相关新闻，请稍后刷新查看结果。");
-            loadTopics();
-        } catch (e) {
-            alert("创建失败: " + e.message);
-        } finally {
-            const btn = document.getElementById("addTopicBtn");
-            btn.disabled = false;
-            btn.textContent = "+ 手动创建专题";
-        }
+        }, "创建中...");
     }
 
     async function editTopic(e, id, oldName) {
         e.stopPropagation();
-        const newName = prompt(
-            `【修改专题名称】\n\n当前名称：${oldName}\n\n注意：\n修改名称将重新生成该专题的 AI 向量，并触发重新扫描。\n这可能会导致：\n1. 新闻匹配逻辑发生变化\n2. 部分旧新闻可能不再匹配（取决于后续逻辑）\n3. 系统负载短暂上升\n\n请输入新的名称：`,
-            oldName
-        );
-
+        const newName = await UI.showPrompt({
+            title: "修改专题名称",
+            message: `当前名称：${oldName}\n修改后将重新生成向量并触发后台重新扫描相关新闻。`,
+            defaultValue: oldName,
+            placeholder: "请输入新的专题名称",
+            confirmText: "保存修改",
+            minLength: 2
+        });
         if (!newName || newName === oldName) return;
-        if (newName.trim().length < 2) {
-            alert("名称太短");
-            return;
-        }
 
         try {
             const resp = await fetch(`/api/topics/${id}`, {
@@ -450,16 +412,14 @@ const DEFAULT_TOPIC_SORT_BY = topicDefaults.SORT_BY || "updated";
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name: newName.trim() })
             });
-
             if (!resp.ok) {
-                const err = await resp.json();
+                const err = await resp.json().catch(() => ({}));
                 throw new Error(err.detail || "请求失败");
             }
-
-            alert("修改成功。\n\n系统已重新生成向量并触发后台重新扫描，请稍后查看更新结果。");
+            UI.showToast("修改成功，系统正在后台重新匹配相关新闻。", "success", 4000);
             loadTopics();
         } catch (e) {
-            alert("修改失败: " + e.message);
+            UI.showToast("修改失败：" + e.message, "error");
         }
     }
 

@@ -1,8 +1,8 @@
 # TrendSonar
 
-当前版本：**v0.2.10**
+当前版本：**v0.2.11**
 
-TrendSonar 是一个面向新闻热点聚合、事件去重、专题追踪、舆情报告和新闻智能体问答的 Web 工具。它会从配置的新闻源中持续抓取内容，结合 Embedding、OpenAI-compatible 大模型、Crawl4AI/Playwright 正文补抓与结构化分析能力，对新闻进行聚类、摘要、分类、情感分析、关键词实体提取、专题整理和报告生成。
+TrendSonar 是一个面向新闻热点聚合、事件去重、专题追踪、舆情报告和新闻智能体问答的 Web 工具。它会从配置的新闻源中持续抓取内容，结合 Embedding、OpenAI-compatible 大模型、`curl_cffi` + `Trafilatura` 静态抽取与复用 Playwright 浏览器池的正文补抓与结构化分析能力，对新闻进行聚类、摘要、分类、情感分析、关键词实体提取、专题整理和报告生成。
 
 项目适合用于搭建个人或团队内部的资讯观察台，例如跟踪行业动态、观察公共事件进展、沉淀关键词报告、生成每日热点简报，或通过智能体按自然语言检索本地新闻库。AI 分析结果依赖新闻源质量、模型能力、提示词和数据积累时间，建议作为辅助阅读与分析工具使用，重要结论仍应回看原文核验。
 
@@ -22,7 +22,7 @@ TrendSonar 是一个面向新闻热点聚合、事件去重、专题追踪、舆
 - 兼容 RSS/XML、JSON 接口和部分网页类热点源。
 - 支持通过管理后台卡片式新增、编辑、删除、测试新闻源。
 - 记录新闻源健康状态，包括最近抓取结果、测试结果、失败次数和错误信息。
-- 使用 Crawl4AI/Playwright 补抓正文，支持动态页面等待、超时、重试和并发控制。
+- 使用 `curl_cffi` + `JSON-LD/Trafilatura` 静态直取与单一复用 Playwright 浏览器池兜底补抓正文，支持域名策略缓存、动态页面等待、超时、重试和并发控制。
 - 支持微博 Cookie、忽略域名、关注关键词过滤等采集辅助配置。
 
 ### 热点列表与语义搜索
@@ -78,7 +78,7 @@ TrendSonar 是一个面向新闻热点聚合、事件去重、专题追踪、舆
 - 数据库：SQLAlchemy Async，默认 SQLite，可配置 PostgreSQL
 - AI 接入：OpenAI-compatible API、`openai` SDK、`pydantic-ai`
 - 向量能力：Embedding API，默认示例使用 SiliconFlow
-- 爬虫能力：aiohttp、BeautifulSoup、Crawl4AI、Playwright
+- 爬虫能力：aiohttp、curl_cffi、Trafilatura、BeautifulSoup、Playwright
 - 前端图表：ECharts
 - 图片生成：Pillow
 - 部署：Docker / Docker Compose
@@ -355,6 +355,7 @@ AI_ROUTE:
 
 ## 更新日志
 
+- **v0.2.11**：全站前端 UI 与 CSS 架构分层重构（新增 `tokens.css` / `components.css`，统一深色模式与 ECharts 实时联动、全站 32 处原生弹窗替换为非阻塞 Toast/确认弹窗，优化首页 AI 抽屉、图谱缩放与枢纽词、专题筛选与时间轴、报告吸顶目录以及管理后台单行顶栏/左侧分组配置/彩色终端日志默认 INFO 筛选）；修复定时调度任务报错陷入死循环的问题（改为报错即暂停并每 5 秒静默检查配置/数据库/手动触发恢复，后台同步展示报错告警条）；重构爬虫架构，移除 `Crawl4AI` 与 `litellm`，升级为 `curl_cffi` + `JSON-LD/Trafilatura` 静态高精度抽取与单一复用 Playwright 浏览器池（空闲自动回收、静态资源拦截、域名策略缓存、RSS `ETag/Last-Modified` 304 缓存与 AI 列表兜底 DOM 瘦身）。
 - **v0.2.10**：修复自动生成全局报告时 `source_dist` 未定义导致 AI 分析段报错的问题；优化全量抓取与管理端新闻源测试的 RSS/JSON 请求头（默认使用标准订阅客户端 UA，并在 HTTP 403/404/406 时自动单次回退浏览器 UA 重试），解决部分海外及 WAF 防护新闻源被误拦或超时的问题，并补充完整异常类型日志记录。
 - **v0.2.9**：全栈安全加固、性能与稳定性全面优化：补齐提示词/专题刷新/管理接口鉴权、公共 AI 接口限流与全站 SSRF 防护（支持 `SSRF_ALLOWLIST` 与 `TRUSTED_PROXY_IPS`），前端全量接入 DOMPurify 消除 Markdown/HTML XSS 风险并将智能体对话升级为 `POST /api/agent/chat`；重构爬虫共享会话与浏览器回收逻辑（消除嵌套双 Chromium 泄漏）、新增新闻源熔断退避与数据库复合索引、移除每轮强制进程重启；统一 AI JSON/布尔解析并修复聚类/专题/搜索准确性问题，拆分超长前后端模块并修复新闻源开关未持久化、弹窗层级与图表竞态等交互缺陷。
 - **v0.2.8**：补强新闻智能体能力，新增网页搜索、网页正文抓取、新闻图片生成和管理端自定义 HTTP 工具；优化新闻源卡片管理、健康状态展示、AI 连通性测试、日志查看、专题候选簇发现与 AI 批量审核参数；强化报告词项分析、专题趋势和新闻详情体验。

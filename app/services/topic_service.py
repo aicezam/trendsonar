@@ -1215,86 +1215,81 @@ class TopicService:
         """
 
         ready_news: List[News] = []
-        use_standalone_crawler = False
         min_content_length = max(10, int(getattr(settings, "CRAWLER_CONTENT_MIN_LENGTH", 30) or 30))
         retry_attempts = max(1, int(getattr(settings, "CRAWLER_RETRY_ATTEMPTS", 2) or 2))
         retry_delay = max(1.0, float(getattr(settings, "CRAWLER_RETRY_DELAY_SECONDS", 8.0) or 8.0))
         fetch_timeout = max(5.0, float(getattr(settings, "CRAWLER_FETCH_TIMEOUT_SECONDS", 45.0) or 45.0))
-        async with crawler_service.make_crawler() as crawler:
-            for news in news_list:
-                cleaned_content = clean_html_tags(news.content or "").strip()
-                existing_summary = get_existing_summary_material(news.summary)
+        for news in news_list:
+            cleaned_content = clean_html_tags(news.content or "").strip()
+            existing_summary = get_existing_summary_material(news.summary)
 
-                if cleaned_content and len(cleaned_content) >= 100:
-                    news.content = cleaned_content
-                    ready_news.append(news)
-                    continue
-                if existing_summary:
-                    logger.info(f"   🧾 使用来源自带摘要作为专题素材: {news.title}")
-                    ready_news.append(news)
-                    continue
-
-                logger.info(f"   📥 正在补全新闻详情: {(news.title or '')[:20]}...")
-                retry_with_new_crawler = False
-
-                async def crawl_once() -> Optional[str]:
-                    """
-                    输入:
-                    - 无，闭包读取新闻 URL 与复用爬虫实例
-
-                    输出:
-                    - 抓取到的正文；失败返回 None
-
-                    作用:
-                    - 为重试工具提供单次正文抓取动作。
-                    """
-
-                    if use_standalone_crawler or retry_with_new_crawler:
-                        return await crawler_service.crawl_content(news.url)
-                    return await crawler_service.crawl_content_with_instance(news.url, crawler)
-
-                async def switch_crawler_before_retry(next_attempt: int) -> None:
-                    """
-                    输入:
-                    - `next_attempt`: 下一次尝试序号
-
-                    输出:
-                    - 无
-
-                    作用:
-                    - 失败后切换为新爬虫实例重试，避免全局清理浏览器打断其他并发抓取。
-                    """
-
-                    nonlocal retry_with_new_crawler, use_standalone_crawler
-                    retry_with_new_crawler = True
-                    use_standalone_crawler = True
-
-                crawled = await retry_async_result(
-                    crawl_once,
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay,
-                    per_attempt_timeout_seconds=fetch_timeout,
-                    min_valid_length=min_content_length,
-                    label=f"正文补抓({news.id})",
-                    before_retry=switch_crawler_before_retry,
-                )
-                if not crawled:
-                    fallback_summary = get_existing_summary_material(news.summary)
-                    if fallback_summary:
-                        logger.warning(f"   ⚠️ 无法获取正文，改用已有摘要作为专题素材: {news.title}")
-                        ready_news.append(news)
-                    else:
-                        logger.warning(f"   ⚠️ 无法获取正文，跳过新闻: {news.title}")
-                    continue
-
-                news.content = crawled
-                if not (news.summary or "").strip():
-                    fresh_summary = await self.ai.generate_summary(news.title, news.content, max_words=200)
-                    if fresh_summary:
-                        news.summary = fresh_summary
-                        await refine_news_title_if_needed(news, summary=fresh_summary, content=news.content or "", ai=self.ai)
-                db.add(news)
+            if cleaned_content and len(cleaned_content) >= 100:
+                news.content = cleaned_content
                 ready_news.append(news)
+                continue
+            if existing_summary:
+                logger.info(f"   🧾 使用来源自带摘要作为专题素材: {news.title}")
+                ready_news.append(news)
+                continue
+
+            logger.info(f"   📥 正在补全新闻详情: {(news.title or '')[:20]}...")
+            bypass_cache = False
+
+            async def crawl_once() -> Optional[str]:
+                """
+                输入:
+                - 无，闭包读取新闻 URL 与是否跳过域名策略缓存标记
+
+                输出:
+                - 抓取到的正文；失败返回 None
+
+                作用:
+                - 为重试工具提供单次正文抓取动作，复用全局 curl_cffi + Playwright 浏览器池。
+                """
+
+                return await crawler_service.crawl_content(news.url, bypass_strategy_cache=bypass_cache)
+
+            async def reset_cache_before_retry(next_attempt: int) -> None:
+                """
+                输入:
+                - `next_attempt`: 下一次尝试序号
+
+                输出:
+                - 无
+
+                作用:
+                - 失败重试时跳过域名策略缓存强制走完整抓取链路。
+                """
+
+                nonlocal bypass_cache
+                bypass_cache = True
+
+            crawled = await retry_async_result(
+                crawl_once,
+                attempts=retry_attempts,
+                delay_seconds=retry_delay,
+                per_attempt_timeout_seconds=fetch_timeout,
+                min_valid_length=min_content_length,
+                label=f"正文补抓({news.id})",
+                before_retry=reset_cache_before_retry,
+            )
+            if not crawled:
+                fallback_summary = get_existing_summary_material(news.summary)
+                if fallback_summary:
+                    logger.warning(f"   ⚠️ 无法获取正文，改用已有摘要作为专题素材: {news.title}")
+                    ready_news.append(news)
+                else:
+                    logger.warning(f"   ⚠️ 无法获取正文，跳过新闻: {news.title}")
+                continue
+
+            news.content = crawled
+            if not (news.summary or "").strip():
+                fresh_summary = await self.ai.generate_summary(news.title, news.content, max_words=200)
+                if fresh_summary:
+                    news.summary = fresh_summary
+                    await refine_news_title_if_needed(news, summary=fresh_summary, content=news.content or "", ai=self.ai)
+            db.add(news)
+            ready_news.append(news)
 
         await db.flush()
         return ready_news

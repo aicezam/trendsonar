@@ -1,10 +1,10 @@
-{# 本文件渲染专题详情页，包括时间线、来源分组、趋势图表和相关新闻列表。 #}
+{# 本文件渲染专题详情页，包括综述、自然流时间轴、趋势图表、多维分析、来源新闻以及共享新闻详情/词项分析弹窗。 #}
 {% extends "base.html" %}
 {% block title %}专题详情 - {{ settings.APP_NAME }}{% endblock %}
 {% block body_class %}page-topic-detail{% endblock %}
 {% block head %}
     <link rel="stylesheet" href="/static/css/pages/topic-detail.css?v={{ settings.VERSION }}">
-    <script src="/static/echarts.min.js"></script>
+    <script src="/static/echarts.min.js?v={{ settings.VERSION }}"></script>
 {% endblock %}
 
 {% block content %}
@@ -95,7 +95,7 @@
             <div class="chart-row two-cols">
                 <div class="chart-card">
                     <div class="chart-header">
-                        <span class="chart-title">媒体来源分布</span>
+                        <span class="chart-title">媒体来源分布 (Top 10)</span>
                     </div>
                     <div id="topicChartSource" class="chart-container"></div>
                 </div>
@@ -136,10 +136,42 @@
         <div id="newsList" class="news-list"></div>
     </div>
 </div>
+
+<div id="newsDetailModal" class="news-detail-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="detailTitle">
+    <div class="news-detail-panel">
+        <div class="news-detail-head">
+            <div>
+                <div class="news-detail-kicker">新闻详情</div>
+                <div id="detailTitle" class="news-detail-title"></div>
+            </div>
+            <button id="detailCloseBtn" class="news-detail-close" type="button" aria-label="关闭新闻详情">×</button>
+        </div>
+        <div id="detailBody" class="news-detail-body">
+            <div class="detail-loading">加载中...</div>
+        </div>
+    </div>
+</div>
+
+<div id="termAnalysisModal" class="term-analysis-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="termAnalysisTitle">
+    <div class="term-analysis-panel">
+        <div class="term-analysis-head">
+            <div>
+                <div class="term-analysis-kicker">词项分析</div>
+                <div id="termAnalysisTitle" class="term-analysis-title"></div>
+            </div>
+            <button id="termAnalysisCloseBtn" class="term-analysis-close" type="button" aria-label="关闭词项分析">×</button>
+        </div>
+        <div id="termAnalysisBody" class="term-analysis-body">
+            <div class="detail-loading">加载中...</div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script src="/static/marked.min.js?v={{ settings.VERSION }}"></script>
 <script id="page-data" type="application/json">{{ {"topicId": topic_id} | tojson }}</script>
+<script src="/static/js/shared/term-analysis-modal.js?v={{ settings.VERSION }}"></script>
+<script src="/static/js/shared/news-detail-modal.js?v={{ settings.VERSION }}"></script>
 <script src="/static/js/pages/topic_detail.js?v={{ settings.VERSION }}"></script>
 {% endblock %}

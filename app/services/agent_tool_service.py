@@ -438,7 +438,7 @@ class AgentToolService:
         - 抓取到的网页正文片段
 
         作用:
-        - 复用项目 Crawl4AI/Playwright 正文抓取链路，供智能体读取公开网页内容。
+        - 复用项目 curl_cffi+Trafilatura 与 Playwright 浏览器池正文抓取链路，供智能体读取公开网页内容。
         """
 
         safe_chars = _safe_limit(max_chars, default=8000, maximum=WEB_CRAWL_MAX_CHARS)

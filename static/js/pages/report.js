@@ -25,6 +25,10 @@
     let pollingStartTime = 0;
     let pollingErrorCount = 0;
     let isGeneratingSummary = false;
+    let msDomain = null;
+    let msRegion = null;
+    let msSource = null;
+    let aiExpanded = false;
 
     let hotNewsState = {
         items: [],
@@ -50,13 +54,8 @@
         return text && text !== "all" ? text : "";
     }
 
-    function getCheckedValues(className, allId) {
-        const cbs = Array.from(document.querySelectorAll("." + className));
-        if (!cbs.length) return "";
-        const allCb = document.getElementById(allId);
-        const checked = cbs.filter(function (cb) { return cb.checked; }).map(function (cb) { return cb.value; });
-        if (!checked.length || (allCb && allCb.checked) || checked.length === cbs.length) return "";
-        return checked.join(",");
+    function getMultiSelectVal(instance) {
+        return instance && typeof instance.getValue === "function" ? instance.getValue() : "";
     }
 
     // 共享词项分析与新闻详情弹窗实例。
@@ -70,9 +69,9 @@
         getExtraParams: function () {
             const p = window.currentReportParams || {};
             return {
-                category: normalFilterValue(p.category) || getCheckedValues("cat-cb", "cat-all"),
-                source: normalFilterValue(p.source) || getCheckedValues("src-cb", "src-all"),
-                region: normalFilterValue(p.region) || getCheckedValues("reg-cb", "reg-all")
+                category: normalFilterValue(p.category) || getMultiSelectVal(msDomain),
+                source: normalFilterValue(p.source) || getMultiSelectVal(msSource),
+                region: normalFilterValue(p.region) || getMultiSelectVal(msRegion)
             };
         },
         onOpenNewsDetail: function (id, opts) {
@@ -111,35 +110,10 @@
         } catch (e) {}
     }
 
-    function toggleSelect(el) {
-        document.querySelectorAll(".select-options.show").forEach(function (opt) {
-            if (opt !== el.nextElementSibling) opt.classList.remove("show");
-        });
-        if (el && el.nextElementSibling) el.nextElementSibling.classList.toggle("show");
-    }
-
-    function buildCheckboxOption(className, value) {
-        const label = document.createElement("label");
-        const input = document.createElement("input");
-        input.type = "checkbox";
-        input.className = className;
-        input.value = value;
-        input.checked = true;
-        const span = document.createElement("span");
-        span.textContent = " " + value;
-        label.appendChild(input);
-        label.appendChild(span);
-        return label;
-    }
-
     function populateFilters() {
-        const list = document.getElementById("domainOptionsList");
-        if (list) {
-            list.innerHTML = "";
-            NEWS_CATEGORIES.forEach(function (cat) {
-                list.appendChild(buildCheckboxOption("cat-cb", cat));
-            });
-        }
+        const domainOpts = NEWS_CATEGORIES.map(function (cat) { return { label: cat, value: cat }; });
+        msDomain = new window.MultiSelect("domainSelect", "全部领域", domainOpts, "", function () {});
+
         ["filter-word_cloud", "filter-source", "filter-sentiment", "filter-list"].forEach(function (id) {
             const select = document.getElementById(id);
             if (!select) return;
@@ -158,14 +132,8 @@
             const res = await fetch("/api/sources");
             if (!res.ok) return;
             const sources = await res.json();
-            const list = document.getElementById("sourceOptionsList");
-            if (!list) return;
-            list.innerHTML = "";
-            if (Array.isArray(sources) && sources.length > 0) {
-                sources.forEach(function (src) { list.appendChild(buildCheckboxOption("src-cb", src)); });
-            } else {
-                list.innerHTML = '<div class="empty-inline">暂无来源数据</div>';
-            }
+            const opts = Array.isArray(sources) ? sources.map(function (s) { return { label: s, value: s }; }) : [];
+            msSource = new window.MultiSelect("sourceSelect", "全部来源", opts, "", function () {});
         } catch (e) {
             console.error("加载媒体源失败", e);
         }
@@ -176,45 +144,22 @@
             const res = await fetch("/api/regions");
             if (!res.ok) return;
             const regions = await res.json();
-            const list = document.getElementById("regionOptionsList");
-            if (!list) return;
-            list.innerHTML = "";
-            if (Array.isArray(regions) && regions.length > 0) {
-                regions.forEach(function (reg) { list.appendChild(buildCheckboxOption("reg-cb", reg)); });
-            } else {
-                list.innerHTML = '<div class="empty-inline">暂无地区数据</div>';
-            }
+            const opts = Array.isArray(regions) ? regions.map(function (r) { return { label: r, value: r }; }) : [];
+            msRegion = new window.MultiSelect("regionSelect", "全部地区", opts, "", function () {});
         } catch (e) {
             console.error("加载地区失败", e);
         }
     }
 
-    function updateGroupTriggerText(cls, textElId, labelName) {
-        const cbs = document.querySelectorAll("." + cls);
-        const checked = Array.from(cbs).filter(function (cb) { return cb.checked; });
-        const textSpan = document.getElementById(textElId);
-        if (!textSpan) return;
-        if (checked.length === cbs.length || cbs.length === 0) {
-            textSpan.textContent = "选择" + labelName + " (全部)";
-        } else if (checked.length === 0) {
-            textSpan.textContent = "选择" + labelName + " (未选)";
-        } else if (checked.length <= 2) {
-            textSpan.textContent = checked.map(function (cb) { return cb.value; }).join(", ");
-        } else {
-            textSpan.textContent = "已选 " + checked.length + " 个" + labelName;
-        }
-    }
-
-    function toggleGroupAll(cls, checked, textElId, labelName) {
-        document.querySelectorAll("." + cls).forEach(function (cb) { cb.checked = checked; });
-        updateGroupTriggerText(cls, textElId, labelName);
-    }
-
-    function checkGroupState(cls, allId, textElId, labelName) {
-        const cbs = Array.from(document.querySelectorAll("." + cls));
-        const allCb = document.getElementById(allId);
-        if (allCb) allCb.checked = cbs.every(function (cb) { return cb.checked; });
-        updateGroupTriggerText(cls, textElId, labelName);
+    function updateAiCollapseState() {
+        const aiContent = document.getElementById("aiContent");
+        const bar = document.getElementById("aiExpandBar");
+        const btn = document.getElementById("toggleAiExpandBtn");
+        if (!aiContent || !bar || !btn) return;
+        const isLong = aiContent.scrollHeight > 420;
+        bar.classList.toggle("is-hidden", !isLong);
+        aiContent.classList.toggle("is-collapsed", isLong && !aiExpanded);
+        btn.textContent = aiExpanded ? "收起综述" : "展开完整综述";
     }
 
     function showBackgroundNotification() {
@@ -354,14 +299,22 @@
         }
     }
 
-    function toggleHistorySidebar() {
+    function setHistorySidebarOpen(open) {
         const sb = document.getElementById("historySidebar");
+        const bd = document.getElementById("historyBackdrop");
         if (!sb) return;
-        sb.classList.toggle("show");
-        if (sb.classList.contains("show")) {
+        const willOpen = Boolean(open);
+        sb.classList.toggle("show", willOpen);
+        if (bd) bd.classList.toggle("show", willOpen);
+        if (willOpen) {
             const keyword = (document.getElementById("keyword")?.value || "").trim();
             loadHistoryList(keyword);
         }
+    }
+
+    function toggleHistorySidebar() {
+        const sb = document.getElementById("historySidebar");
+        setHistorySidebarOpen(!(sb && sb.classList.contains("show")));
     }
 
     async function loadHistoryList(keyword) {
@@ -489,12 +442,13 @@
 
             const mode = resolvedKeyword ? "keyword" : "dashboard";
             syncReportUrl(id, resolvedKeyword);
+            setHistorySidebarOpen(false);
             switchView(mode);
             renderReport(data, mode);
             loadHistoryList(resolvedKeyword);
         } catch (e) {
             if (e && e.name === "AbortError") return;
-            alert("加载报告失败: " + ((e && e.message) || e));
+            UI.showToast("加载报告失败：" + ((e && e.message) || e), "error");
         } finally {
             if (reportLoadAbort === controller) {
                 reportLoadAbort = null;
@@ -555,6 +509,7 @@
                 scheduleFlush();
             }
             flush();
+            updateAiCollapseState();
             if (!fullText.trim() && !signal.aborted) {
                 aiContent.innerHTML = '<div class="empty-inline">暂无 AI 分析内容</div>';
             }
@@ -577,29 +532,9 @@
         const end = document.getElementById("endDate")?.value || "";
         const limit = document.getElementById("limitSelect")?.value || "0";
 
-        const allCb = document.getElementById("cat-all");
-        let category = "all";
-        if (allCb && !allCb.checked) {
-            const selected = Array.from(document.querySelectorAll(".cat-cb:checked")).map(function (cb) { return cb.value; });
-            if (!selected.length) {
-                alert("请至少选择一个领域");
-                return;
-            }
-            category = selected.join(",");
-        }
-
-        const allSrcCb = document.getElementById("src-all");
-        let source = "";
-        if (allSrcCb && !allSrcCb.checked) {
-            source = Array.from(document.querySelectorAll(".src-cb:checked")).map(function (cb) { return cb.value; }).join(",");
-        }
-
-        const allRegCb = document.getElementById("reg-all");
-        let region = "all";
-        if (allRegCb && !allRegCb.checked) {
-            const selectedReg = Array.from(document.querySelectorAll(".reg-cb:checked")).map(function (cb) { return cb.value; });
-            if (selectedReg.length > 0) region = selectedReg.join(",");
-        }
+        const category = getMultiSelectVal(msDomain) || "all";
+        const source = getMultiSelectVal(msSource);
+        const region = getMultiSelectVal(msRegion) || "all";
 
         window.currentReportParams = { keyword: keyword, start_date: start, end_date: end, limit: limit, category: category, source: source, region: region };
 
@@ -655,7 +590,7 @@
                 showBackgroundNotification();
                 startPolling(keyword, baselineId);
             } catch (e) {
-                alert("任务提交失败: " + ((e && e.message) || "请稍后重试"));
+                UI.showToast("任务提交失败：" + ((e && e.message) || "请稍后重试"), "error");
             } finally {
                 if (loadingEl) loadingEl.style.display = "none";
             }
@@ -697,7 +632,7 @@
                 if (el) el.value = "all";
             });
         } catch (e) {
-            alert("生成失败: " + ((e && e.message) || e));
+            UI.showToast("生成失败：" + ((e && e.message) || e), "error");
         } finally {
             if (loadingEl) loadingEl.style.display = "none";
         }
@@ -706,13 +641,15 @@
     function switchView(mode) {
         const common = document.getElementById("commonCharts");
         const keyw = document.getElementById("keywordView");
+        const tocKey = document.getElementById("tocKeywordLink");
         if (common) common.classList.remove("is-hidden");
         if (mode === "keyword") {
             if (keyw) keyw.classList.remove("is-hidden");
+            if (tocKey) tocKey.classList.remove("is-hidden");
         } else {
             if (keyw) keyw.classList.add("is-hidden");
-            const sb = document.getElementById("historySidebar");
-            if (sb) sb.classList.remove("show");
+            if (tocKey) tocKey.classList.add("is-hidden");
+            setHistorySidebarOpen(false);
         }
     }
 
@@ -733,8 +670,8 @@
                 start_date: p.start_date || start,
                 end_date: p.end_date || end,
                 category: normalFilterValue(category),
-                region: normalFilterValue(p.region) || getCheckedValues("reg-cb", "reg-all"),
-                source: normalFilterValue(p.source) || getCheckedValues("src-cb", "src-all")
+                region: normalFilterValue(p.region) || getMultiSelectVal(msRegion),
+                source: normalFilterValue(p.source) || getMultiSelectVal(msSource)
             });
             if (type === "list") {
                 params.set("limit", String(HOT_NEWS_FETCH_SIZE));
@@ -766,7 +703,8 @@
 
     function renderReport(data, mode) {
         window.currentReportParams = data.params || {};
-        ["aiSection", "metricsSection", "tableSection"].forEach(function (id) {
+        aiExpanded = false;
+        ["aiSection", "metricsSection", "tableSection", "reportToc"].forEach(function (id) {
             const el = document.getElementById(id);
             if (el) el.classList.remove("is-hidden");
         });
@@ -817,6 +755,7 @@
             } else if (aiText && (aiStatus === "done" || aiText.length > 20)) {
                 aiText = aiText.replace(/\n{3,}/g, "\n\n");
                 aiContent.innerHTML = Charts.enhanceClickableAnalysis(UI.renderSafeMarkdown(aiText));
+                updateAiCollapseState();
             } else {
                 streamAiAnalysis(data.id, (data.params && (data.params.q || data.params.keyword)) || "");
             }
@@ -888,38 +827,28 @@
         if ((p.start_date || p.start) && startDateInput) startDateInput.value = p.start_date || p.start;
         if ((p.end_date || p.end) && endDateInput) endDateInput.value = p.end_date || p.end;
         if (p.limit && document.getElementById("limitSelect")) document.getElementById("limitSelect").value = p.limit;
-
-        const setChecks = function (cls, allId, valStr) {
-            const allCb = document.getElementById(allId);
-            const cbs = document.querySelectorAll("." + cls);
-            if (!valStr || valStr === "all") {
-                if (allCb) allCb.checked = true;
-                cbs.forEach(function (cb) { cb.checked = true; });
-            } else {
-                if (allCb) allCb.checked = false;
-                const vals = String(valStr).split(",");
-                cbs.forEach(function (cb) { cb.checked = vals.includes(cb.value); });
-            }
-        };
-        setChecks("cat-cb", "cat-all", p.category);
-        setChecks("src-cb", "src-all", p.source);
-        setChecks("reg-cb", "reg-all", p.region);
-        updateGroupTriggerText("cat-cb", "domainTriggerText", "领域");
-        updateGroupTriggerText("src-cb", "sourceTriggerText", "来源");
-        updateGroupTriggerText("reg-cb", "regionTriggerText", "地区");
+        if (msDomain) msDomain.updateSelected(p.category === "all" ? "" : (p.category || ""));
+        if (msSource) msSource.updateSelected(p.source === "all" ? "" : (p.source || ""));
+        if (msRegion) msRegion.updateSelected(p.region === "all" ? "" : (p.region || ""));
     }
 
     async function deleteCurrentReport(triggerBtn) {
         if (!IS_ADMIN) {
-            alert("仅登录后才可删除报告");
+            UI.showToast("仅登录后才可删除报告", "warn");
             return;
         }
         const keyword = (document.getElementById("keyword")?.value || "").trim();
         if (!currentReportId) {
-            alert("当前报告尚未缓存，无法删除");
+            UI.showToast("当前报告尚未缓存，无法删除", "warn");
             return;
         }
-        if (!confirm("确定要删除当前报告吗？此操作不可恢复。")) return;
+        const confirmed = await UI.showConfirm({
+            title: "删除当前报告",
+            message: "确定要删除当前报告吗？此操作不可恢复。",
+            confirmText: "确认删除",
+            danger: true
+        });
+        if (!confirmed) return;
 
         return UI.withBusyButton(triggerBtn, async function () {
             try {
@@ -929,6 +858,7 @@
                     throw new Error(err.detail || ("删除失败 (" + resp.status + ")"));
                 }
                 currentReportId = null;
+                UI.showToast("报告已删除", "success");
                 await Promise.all([loadHistoryList(keyword), loadRecentReports()]);
                 if (keyword) {
                     const res = await fetch("/api/report/history?keyword=" + encodeURIComponent(keyword) + "&limit=1");
@@ -940,7 +870,7 @@
                 }
                 await loadDefaultReport();
             } catch (e) {
-                alert("删除失败: " + ((e && e.message) || e));
+                UI.showToast("删除失败：" + ((e && e.message) || e), "error");
             }
         }, "删除中...");
     }
@@ -954,12 +884,15 @@
         const safeHtml = UI.sanitizeHtml(summary);
         const textLength = UI.extractPlainText(safeHtml).length;
         if (textLength <= 300) {
-            return safeHtml + ' <button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成</button>';
+            return '<div class="summary-content">' + safeHtml + "</div>" +
+                '<div class="summary-actions"><button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成摘要</button></div>';
         }
         return '<div id="summary-content-' + newsId + '" class="summary-content collapsed">' + safeHtml + "</div>" +
-            '<button id="btn-expand-' + newsId + '" class="btn-link" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="true">查看全部</button>' +
-            '<button id="btn-collapse-' + newsId + '" class="btn-link is-hidden" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="false">收起</button>' +
-            '<button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成</button>';
+            '<div class="summary-actions">' +
+                '<button id="btn-expand-' + newsId + '" class="btn-link" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="true">查看全部</button>' +
+                '<button id="btn-collapse-' + newsId + '" class="btn-link is-hidden" type="button" data-action="toggle-summary" data-news-id="' + newsId + '" data-expand="false">收起</button>' +
+                '<button class="btn-regen" type="button" data-action="generate-summary" data-news-id="' + newsId + '">重新生成摘要</button>' +
+            "</div>";
     }
 
     function toggleSummary(id, showFull) {
@@ -996,8 +929,9 @@
             box.innerHTML = renderSummaryHtml(data.summary, newsId);
             const item = hotNewsState.items.find(function (i) { return Number(i.id) === newsId; });
             if (item) item.summary = data.summary;
+            UI.showToast("摘要已更新", "success");
         } catch (err) {
-            alert("生成失败：" + ((err && err.message) || "请稍后重试"));
+            UI.showToast("生成失败：" + ((err && err.message) || "请稍后重试"), "error");
             box.innerHTML = originalContent;
         } finally {
             isGeneratingSummary = false;
@@ -1042,7 +976,7 @@
                     "</div>" +
                     '<div class="meta-right">' +
                         '<span class="news-meta-item meta-time">' + UI.escapeHtml(timeStr) + "</span>" +
-                        '<span class="news-meta-item meta-action" role="button" tabindex="0" data-action="open-news-detail" data-news-id="' + newsId + '">详情</span>' +
+                        '<button class="news-meta-item meta-action" type="button" data-action="open-news-detail" data-news-id="' + newsId + '">详情</button>' +
                     "</div>" +
                 "</div>" +
                 '<div class="summary-box" id="summary-' + newsId + '">' + renderSummaryHtml(news.summary, newsId) + "</div>" +
@@ -1105,9 +1039,9 @@
                 q: p.keyword || keyword,
                 start_date: p.start_date || (startDateInput ? startDateInput.value : ""),
                 end_date: p.end_date || (endDateInput ? endDateInput.value : ""),
-                category: normalFilterValue(hotNewsState.category) || normalFilterValue(p.category) || getCheckedValues("cat-cb", "cat-all"),
-                region: normalFilterValue(p.region) || getCheckedValues("reg-cb", "reg-all"),
-                source: normalFilterValue(p.source) || getCheckedValues("src-cb", "src-all"),
+                category: normalFilterValue(hotNewsState.category) || normalFilterValue(p.category) || getMultiSelectVal(msDomain),
+                region: normalFilterValue(p.region) || getMultiSelectVal(msRegion),
+                source: normalFilterValue(p.source) || getMultiSelectVal(msSource),
                 limit: String(HOT_NEWS_FETCH_SIZE),
                 offset: String(hotNewsState.offset)
             });
@@ -1175,11 +1109,47 @@
 
     function bindStaticEvents() {
         document.getElementById("openSettingsBtn")?.addEventListener("click", openSettingsModal);
+        document.getElementById("btnOpenHistory")?.addEventListener("click", toggleHistorySidebar);
         document.getElementById("btnBackToGlobal")?.addEventListener("click", loadDefaultReport);
-        document.getElementById("historySidebarClose")?.addEventListener("click", toggleHistorySidebar);
+        document.getElementById("historySidebarClose")?.addEventListener("click", function () { setHistorySidebarOpen(false); });
+        document.getElementById("historyBackdrop")?.addEventListener("click", function () { setHistorySidebarOpen(false); });
         document.getElementById("closeSettingsBtn")?.addEventListener("click", closeSettingsModal);
         document.getElementById("cancelSettingsBtn")?.addEventListener("click", closeSettingsModal);
         document.getElementById("hideBackgroundNotificationBtn")?.addEventListener("click", hideBackgroundNotification);
+        document.getElementById("toggleAiExpandBtn")?.addEventListener("click", function () {
+            aiExpanded = !aiExpanded;
+            updateAiCollapseState();
+        });
+        document.querySelectorAll("#reportToc .report-toc-link").forEach(function (link) {
+            link.addEventListener("click", function (e) {
+                const href = link.getAttribute("href") || "";
+                const target = href.startsWith("#") ? document.querySelector(href) : null;
+                if (target) {
+                    e.preventDefault();
+                    document.querySelectorAll("#reportToc .report-toc-link").forEach(function (a) { a.classList.remove("active"); });
+                    link.classList.add("active");
+                    window.scrollTo({ top: target.getBoundingClientRect().top + window.scrollY - 116, behavior: "smooth" });
+                }
+            });
+        });
+
+        // 吸顶目录随滚动自动高亮当前可视分区（ScrollSpy）。
+        window.addEventListener("scroll", UI.debounce(function () {
+            const toc = document.getElementById("reportToc");
+            if (!toc || toc.classList.contains("is-hidden")) return;
+            const links = Array.from(toc.querySelectorAll(".report-toc-link:not(.is-hidden)"));
+            let activeLink = links[0] || null;
+            for (let i = 0; i < links.length; i++) {
+                const target = document.querySelector(links[i].getAttribute("href") || "");
+                if (target && !target.classList.contains("is-hidden")) {
+                    const top = target.getBoundingClientRect().top;
+                    if (top <= 150) activeLink = links[i];
+                }
+            }
+            if (activeLink) {
+                links.forEach(function (a) { a.classList.toggle("active", a === activeLink); });
+            }
+        }, 80), { passive: true });
 
         const confirmBtn = document.getElementById("confirmGenerateBtn");
         if (confirmBtn) {
@@ -1211,28 +1181,11 @@
         document.querySelectorAll(".chart-filter[data-chart-type]").forEach(function (select) {
             select.addEventListener("change", function () { updateChart(select.dataset.chartType, select.value); });
         });
-        document.querySelectorAll("[data-select-trigger]").forEach(function (trigger) {
-            trigger.addEventListener("click", function () { toggleSelect(trigger); });
-        });
-
-        document.getElementById("cat-all")?.addEventListener("change", function (e) { toggleGroupAll("cat-cb", e.currentTarget.checked, "domainTriggerText", "领域"); });
-        document.getElementById("reg-all")?.addEventListener("change", function (e) { toggleGroupAll("reg-cb", e.currentTarget.checked, "regionTriggerText", "地区"); });
-        document.getElementById("src-all")?.addEventListener("change", function (e) { toggleGroupAll("src-cb", e.currentTarget.checked, "sourceTriggerText", "来源"); });
-
-        document.addEventListener("change", function (event) {
-            const target = event.target;
-            if (target.classList.contains("cat-cb")) checkGroupState("cat-cb", "cat-all", "domainTriggerText", "领域");
-            else if (target.classList.contains("src-cb")) checkGroupState("src-cb", "src-all", "sourceTriggerText", "来源");
-            else if (target.classList.contains("reg-cb")) checkGroupState("reg-cb", "reg-all", "regionTriggerText", "地区");
-        });
 
         document.addEventListener("click", function (e) {
-            document.querySelectorAll(".custom-select").forEach(function (select) {
-                if (!select.contains(e.target)) {
-                    const opts = select.querySelector(".select-options");
-                    if (opts) opts.classList.remove("show");
-                }
-            });
+            if (!e.target.closest(".ms-container")) {
+                document.querySelectorAll(".ms-dropdown.show").forEach(function (d) { d.classList.remove("show"); });
+            }
 
             const termEl = e.target.closest(".report-clickable-term");
             if (termEl) {
@@ -1266,7 +1219,7 @@
                 else if (settingsModal && settingsModal.classList.contains("show")) closeSettingsModal();
                 else {
                     const sb = document.getElementById("historySidebar");
-                    if (sb && sb.classList.contains("show")) sb.classList.remove("show");
+                    if (sb && sb.classList.contains("show")) setHistorySidebarOpen(false);
                 }
                 return;
             }
