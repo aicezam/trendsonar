@@ -1,7 +1,7 @@
 # TASK.md
 
 ## 当前状态
-- **v0.2.11 发布准备**：已完成全站 UI 重构、管理后台升级、调度器报错暂停与新版爬虫架构重构（2026-12-26），本机已卸载冗余 `Crawl4AI` / `litellm`，全部 72 项后端测试通过，正在推送 Git、构建 Docker Hub 镜像并同步升级 fnOS NAS 演示站点。
+- **v0.2.11 已正式发布（含瘦身镜像 1.15 GB）**：已完成全站 UI 重构、管理后台升级、调度器报错暂停、新版 `curl_cffi + Trafilatura + 复用 Playwright` 爬虫架构、`topic_service.py` 补全 `defer` 导入以及 `Dockerfile` 极致瘦身（2.75 GB → 1.15 GB，无头 Playwright + 文泉驿微米黑字体实测通过）；已推送 GitHub (`v0.2.11`)、Docker Hub (`instarsea/trendsonar:v0.2.11` & `latest`) 并升级 fnOS NAS 双演示容器。
 
 ## 本轮主要变更
 1. **CSS 分层重构与去重**：

@@ -19,6 +19,7 @@ data/*.db-*
 data/*.json
 !data/news_sources.json
 docker/
+docs/
 logs/
 static/generated/
 .env
