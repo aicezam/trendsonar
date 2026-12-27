@@ -181,11 +181,6 @@ body.page-topic-detail .grid {
     margin-top: 18px;
 }
 
-body.page-topic-detail .topic-record-card .markdown-body,
-body.page-topic-detail .topic-record-card .text {
-    max-width: 74ch;
-}
-
 body.page-topic-detail .timeline {
     display: flex;
     flex-direction: column;

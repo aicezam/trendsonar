@@ -1,9 +1,16 @@
 # TASK.md
 
 ## 当前状态
-- **v0.2.11 已正式发布（含瘦身镜像 1.15 GB）**：已完成全站 UI 重构、管理后台升级、调度器报错暂停、新版 `curl_cffi + Trafilatura + 复用 Playwright` 爬虫架构、`topic_service.py` 补全 `defer` 导入以及 `Dockerfile` 极致瘦身（2.75 GB → 1.15 GB，无头 Playwright + 文泉驿微米黑字体实测通过）；已推送 GitHub (`v0.2.11`)、Docker Hub (`instarsea/trendsonar:v0.2.11` & `latest`) 并升级 fnOS NAS 双演示容器。
+- **v0.2.12 已正式发布**：已完成卡片正文通栏排版修复、版本号升级（`0.2.12`）与文档更新；已推送 GitHub（`v0.2.12`）、Docker Hub（`instarsea/trendsonar:v0.2.12` & `latest`）并完成 fnOS NAS 双演示容器（`ainews.izam.cn` / `mednews.izam.cn`）更新与实测验真。
 
-## 本轮主要变更
+## 本轮主要变更（v0.2.12）
+1. **卡片正文通栏排版修复**：
+   - 移除 `static/css/components.css` 中 `.summary-box` 的 `max-width: 82ch`，修复首页与报告页新闻卡片摘要仅占左侧约六成、右侧大面积留白的问题。
+   - 同步移除 `static/css/pages/topics.css`（`.hint` 的 `58ch`、`.topic-summary` 的 `84ch`）及 `static/css/pages/topic-detail.css`（`.topic-record-card` 的 `74ch`）中同类偏窄行宽限制，并经 Playwright 渲染确认卡片正文与卡片内容区等宽通栏显示（`1114px / 1114px`）。
+2. **版本升级与文档更新**：
+   - 将 `app/core/config.py` 中 `VERSION` 与 `AI_USER_AGENT` 升级至 `0.2.12`，同步更新 `README.md` 与 `README.en-US.md` 版本号及更新日志。
+
+## v0.2.11 已发布变更
 1. **CSS 分层重构与去重**：
    - 新增 `static/css/tokens.css` 与 `static/css/components.css`，重写 `static/css/base.css` 及全部 6 个页面 CSS，清除跨文件复制与多轮补丁覆盖，统一 `1200px` 容器宽度与 `480/640/768/1024px` 四个响应式断点。
 2. **深色模式修复与图表实时联动**：

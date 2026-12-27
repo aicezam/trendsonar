@@ -507,7 +507,6 @@ select.admin-input,
     color: var(--text-body);
     font-size: 0.92rem;
     line-height: 1.72;
-    max-width: 82ch;
     overflow-wrap: break-word;
 }
 

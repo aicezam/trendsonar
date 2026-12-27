@@ -40,7 +40,6 @@ body.page-topics .page-title {
 
 body.page-topics .hint {
     margin: 6px 0 0;
-    max-width: 58ch;
     color: var(--text-secondary);
     font-size: 0.9rem;
 }
@@ -275,7 +274,6 @@ body.page-topics .topic-summary {
     color: var(--text-body);
     font-size: 0.92rem;
     line-height: 1.68;
-    max-width: 84ch;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;

@@ -2,7 +2,7 @@
 
 # TrendSonar
 
-Current Version: **v0.2.11**
+Current Version: **v0.2.12**
 
 TrendSonar is a web tool designed for news aggregation, event deduplication, topic tracking, public opinion reporting, and news agent Q&A. It continuously fetches content from configured news sources, leveraging Embedding, OpenAI-compatible LLMs, `curl_cffi` + `Trafilatura` static extraction, and a reusable Playwright browser pool for content fetching and structured analysis, to cluster, summarize, categorize, perform sentiment analysis, extract keywords/entities, organize topics, and generate reports.
 
@@ -357,6 +357,7 @@ If you need to expand RSS or hot news sources, refer to:
 
 ## Changelog
 
+- **v0.2.12**: Fixed narrow `ch`-based `max-width` constraints on news card summaries (homepage & report page), topic descriptions/summaries, and topic detail overviews so card text spans cleanly across the full card width.
 - **v0.2.11**: Full-site UI and layered CSS refactor (`tokens.css` / `components.css`, unified dark mode with live ECharts theme sync, replaced all 32 native alerts/confirms/prompts with non-blocking Toast/modal dialogs, upgraded homepage AI drawer, graph zoom & hub terms, topic filters & timeline, report sticky TOC, and redesigned admin workspace with single-row topbar, sidebar-grouped config, and colored log terminal defaulting to `INFO`); fixed scheduled pipeline infinite error loop by pausing on errors and silently checking every 5s for config/DB/manual recovery with a live admin alert banner; replaced `Crawl4AI`/`litellm` with a leaner, higher-accuracy `curl_cffi` + `JSON-LD/Trafilatura` static extractor and single reusable Playwright browser pool (idle reaping, asset blocking, domain strategy cache, RSS `ETag/Last-Modified` 304 caching, and DOM-compacted AI fallback).
 - **v0.2.10**: Fixed undefined `source_dist` variable breaking AI analysis during global report generation; switched RSS/JSON feed fetching and admin source testing to standard RSS reader headers with automatic single fallback retry to browser User-Agent on HTTP 403/404/406 to avoid Akamai/Cloudflare WAF false blocks, and improved empty-message exception logging.
 - **v0.2.9**: Full-stack security hardening, performance, and stability release: added admin auth guards on prompts/topic refresh/admin routes, IP rate limiting on public AI endpoints, global SSRF protection (`SSRF_ALLOWLIST`, `TRUSTED_PROXY_IPS`), site-wide DOMPurify XSS sanitization, and `POST /api/agent/chat`; refactored crawler session reuse & browser lifecycle (eliminating nested Chromium leaks), added source circuit breaker and composite DB indexes, and removed forced per-cycle restarts; unified AI JSON/bool parsing, tightened clustering/topic/search accuracy, modularized large frontend/backend files, and fixed admin source toggle persistence, modal ESC layering, and chart race conditions.
